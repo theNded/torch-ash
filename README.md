@@ -29,13 +29,21 @@ Note for a more user-friendly interface and further extensions, I have fully rew
 
 
 ## Install
-First, install [PyTorch](https://pytorch.org/get-started/locally/).
-Optionally install [nerfacc](https://pypi.org/project/nerfacc/0.2.1/) for volume rendering.
+Requires Python >= 3.10, a C++20-compatible host compiler, CUDA Toolkit (tested with CUDA 13.0 and PyTorch 2.x), and CMake >= 3.18 (installed automatically as a build dependency or via `pip`/`uv`).
 
-cmake is required in the conda environment for compiling the source code.
-```
+First, install [PyTorch](https://pytorch.org/get-started/locally/) matching your CUDA version, then install `torch-ash` (with `--no-build-isolation` so the CUDA extension builds against your installed PyTorch):
+```sh
 git clone --recursive git@github.com:theNded/torch-ash.git
-pip install . --verbose
+cd torch-ash
+pip install --no-build-isolation -e ".[demo,dev]"
+```
+(Or with `uv`: `uv pip install --no-build-isolation -e ".[demo,dev]"`.)
+
+Note: volume rendering in `demo/` now uses a built-in vectorized PyTorch renderer (`demo/volume_rendering.py`) and no longer requires `nerfacc`.
+
+Run the unit test suite with:
+```sh
+pytest unittests/
 ```
 
 ## Engine (ASH)
@@ -49,15 +57,15 @@ hashmap = HashMap(key_dim=3, value_dims={"color": 3, "depth": 1}, capacity=100, 
 
 # To insert
 keys = (torch.rand(10, 3) * 100).int().cuda()
-values = {"colors": torch.rand(10, 3).float().cuda(), "depth": torch.rand(10, 1).float().cuda()}
+values = {"color": torch.rand(10, 3).float().cuda(), "depth": torch.rand(10, 1).float().cuda()}
 hashmap.insert(keys, values)
 
 # To query
 query_keys = (torch.rand(10, 3) * 100).int().cuda()
-indices, masks = hashmap.find(query_keys)
+masks, indices = hashmap.find(query_keys)
 
 # To enumerate
-all_indices, all_values = hashmap.items(return_indices=True, return_values=True)
+all_keys, all_indices, all_values = hashmap.items(return_indices=True, return_values=True)
 ```
 
 ## SparseDenseGrids for Surface Reconstruction
@@ -81,21 +89,21 @@ These datasets are organized by
 - intrinsic.txt
 ```
 
-To run the demo,
+To run the demo (outputs `mesh_raw.ply`, `mesh_filtered.ply`, and `grid.pt` to `--output_dir`; pass `--vis` for an interactive Open3D window):
 ```sh
 # Unbounded scenes, sensor depth
-python demo/rgbd_fusion.py --path /path/to/dataset/samples --voxel_size 0.015 --depth_type sensor
+python demo/rgbd_fusion.py --path /path/to/dataset/samples --voxel_size 0.015 --depth_type sensor --output_dir outputs/fusion_sensor
 
 # Bounded scenes, learned depth
-python demo/rgbd_fusion.py --path /path/to/dataset/samples --resolution 512 --depth_type learned
+python demo/rgbd_fusion.py --path /path/to/dataset/samples --resolution 512 --depth_type learned --output_dir outputs/fusion_learned
 ```
 
 ### Demo: surface refinement [CVPR 23]
-With learned depth, the fusion result is usually noisy. We can apply volume rendering to further optimize the shape:
+With learned depth, the fusion result is usually noisy. We can apply differentiable volume rendering to further optimize the shape:
+```sh
+python demo/train_scene_recon.py --path /path/to/dataset/samples --voxel_size 0.015 --depth_type learned --output_dir logs/scene0050
 ```
-python demo/train_scene_recon.py --path /path/to/dataset/samples --voxel_size 0.015 --depth_type learned
-```
-We start with a local 7x7x7 Gaussian filter to smooth the initialization.
+We start with a local 7x7x7 Gaussian filter to smooth the initialization (`mesh_init.ply`).
 <table>
   <tr>
   <td><img src="https://github.com/theNded/theNded.github.io/blob/master/assets/images/ash-nofilter.png" width="480"/></td>
@@ -103,7 +111,12 @@ We start with a local 7x7x7 Gaussian filter to smooth the initialization.
   </tr>
 </table>
 
-Volume rendering follows the initialization. The results will be written in `logs/datetime`. At every 500 iterations, mesh will be extracted and stored. The optimization will start with ripples on the surfaces, but finally converge to smooth reconstructions as shown above.
+Volume rendering follows the initialization. Results (`mesh_init.ply`, periodic `mesh_<step>.ply`, `eval_<step>.png`, TensorBoard logs, and `grid.pt`) are written to `--output_dir` (default `logs/<timestamp>`). At every `--eval_every` iterations (default 500), a mesh and evaluation render are stored.
+
+To render headless multi-view PNG previews of any extracted mesh (orbit views or dataset camera views):
+```sh
+python demo/render_mesh.py logs/scene0050/mesh_2000.ply --dataset /path/to/dataset/samples --num_views 4 --with_gt
+```
 
 
 ## API Usage
@@ -111,11 +124,12 @@ Here is a brief summary of basic usage, doc will be online soon.
 ### Allocation
 We first initialize a 3D sparse-dense grid with 10000 sparse grid blocks. Each sparse grid contains a dense 8^3=512 array of cells, whose size is 0.01m.
 ```python
-grid = UboundedSparseDenseGrid(in_dim=3,
-                               num_embeddings=10000,
-                               grid_dim=16,
-                               embedding_dims=8,
-                               cell_size=0.01)
+grid = UnboundedSparseDenseGrid(in_dim=3,
+                                num_embeddings=10000,
+                                grid_dim=8,
+                                embedding_dim=8,
+                                cell_size=0.01,
+                                device="cuda:0")
 ```
 
 ### Initialization
