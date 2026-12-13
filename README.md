@@ -29,21 +29,20 @@ Note for a more user-friendly interface and further extensions, I have fully rew
 
 
 ## Install
-Requires Python >= 3.10, a C++20-compatible host compiler, CUDA Toolkit (tested with CUDA 13.0 and PyTorch 2.x), and CMake >= 3.18 (installed automatically as a build dependency or via `pip`/`uv`).
+Requires Python >= 3.10, a C++20-compatible host compiler, CUDA Toolkit (tested with CUDA 13.0 and PyTorch 2.x), and CMake >= 3.18 (installed automatically as a build dependency).
 
-First, install [PyTorch](https://pytorch.org/get-started/locally/) matching your CUDA version, then install `torch-ash` (with `--no-build-isolation` so the CUDA extension builds against your installed PyTorch):
 ```sh
 git clone --recursive git@github.com:theNded/torch-ash.git
 cd torch-ash
-pip install --no-build-isolation -e ".[demo,dev]"
+uv sync --extra demo   # builds stdgpu and the CUDA extension against the locked PyTorch
 ```
-(Or with `uv`: `uv pip install --no-build-isolation -e ".[demo,dev]"`.)
+No `pip`, `--no-build-isolation` or `CUDA_HOME`/`PATH` setup is needed: `uv` builds the extension in an isolated environment with the same `torch` it installs, and `setup.py` finds the CUDA toolkit (`/usr/local/cuda*`) by itself. Re-running `uv sync` rebuilds only when `ash/src/**`, `setup.py`, `pyproject.toml` or stdgpu change.
 
 Note: volume rendering in `demo/` now uses a built-in vectorized PyTorch renderer (`demo/volume_rendering.py`) and no longer requires `nerfacc`.
 
 Run the unit test suite with:
 ```sh
-pytest unittests/
+uv run pytest
 ```
 
 ## Engine (ASH)
@@ -92,16 +91,16 @@ These datasets are organized by
 To run the demo (outputs `mesh_raw.ply`, `mesh_filtered.ply`, and `grid.pt` to `--output_dir`; pass `--vis` for an interactive Open3D window):
 ```sh
 # Unbounded scenes, sensor depth
-python demo/rgbd_fusion.py --path /path/to/dataset/samples --voxel_size 0.015 --depth_type sensor --output_dir outputs/fusion_sensor
+uv run python demo/rgbd_fusion.py --path /path/to/dataset/samples --voxel_size 0.015 --depth_type sensor --output_dir outputs/fusion_sensor
 
 # Bounded scenes, learned depth
-python demo/rgbd_fusion.py --path /path/to/dataset/samples --resolution 512 --depth_type learned --output_dir outputs/fusion_learned
+uv run python demo/rgbd_fusion.py --path /path/to/dataset/samples --resolution 512 --depth_type learned --output_dir outputs/fusion_learned
 ```
 
 ### Demo: surface refinement [CVPR 23]
 With learned depth, the fusion result is usually noisy. We can apply differentiable volume rendering to further optimize the shape:
 ```sh
-python demo/train_scene_recon.py --path /path/to/dataset/samples --voxel_size 0.015 --depth_type learned --output_dir logs/scene0050
+uv run python demo/train_scene_recon.py --path /path/to/dataset/samples --voxel_size 0.015 --depth_type learned --output_dir logs/scene0050
 ```
 We start with a local 7x7x7 Gaussian filter to smooth the initialization (`mesh_init.ply`).
 <table>
@@ -115,7 +114,7 @@ Volume rendering follows the initialization. Results (`mesh_init.ply`, periodic 
 
 To render headless multi-view PNG previews of any extracted mesh (orbit views or dataset camera views):
 ```sh
-python demo/render_mesh.py logs/scene0050/mesh_2000.ply --dataset /path/to/dataset/samples --num_views 4 --with_gt
+uv run python demo/render_mesh.py logs/scene0050/mesh_2000.ply --dataset /path/to/dataset/samples --num_views 4 --with_gt
 ```
 
 

@@ -1,9 +1,11 @@
+import glob
 import os
 import os.path as osp
 import subprocess
 
 from setuptools import setup
-from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
+import torch.utils.cpp_extension as _cpp_ext
+from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 ROOT_DIR = osp.dirname(osp.abspath(__file__))
 
@@ -12,6 +14,30 @@ ROOT_DIR = osp.dirname(osp.abspath(__file__))
 STDGPU_DIR = osp.join(ROOT_DIR, "ext", "stdgpu")
 STDGPU_BUILD_DIR = osp.join(ROOT_DIR, "build", "stdgpu", "build")
 STDGPU_INSTALL_DIR = osp.join(ROOT_DIR, "build", "stdgpu", "install")
+
+
+def find_cuda_home():
+    """Locate the CUDA toolkit without requiring CUDA_HOME or PATH to be set.
+
+    torch already checks $CUDA_HOME, `nvcc` on PATH and /usr/local/cuda; fall
+    back to the newest versioned /usr/local/cuda-* toolkit that ships nvcc.
+    """
+    home = _cpp_ext.CUDA_HOME
+    if home and osp.isfile(osp.join(home, "bin", "nvcc")):
+        return home
+    candidates = sorted(glob.glob("/usr/local/cuda*/bin/nvcc"), reverse=True)
+    return osp.dirname(osp.dirname(candidates[0])) if candidates else None
+
+
+CUDA_HOME = find_cuda_home()
+if CUDA_HOME:
+    # Make nvcc discoverable by CMake (stdgpu) and by torch's BuildExtension,
+    # also inside uv's isolated build environment.
+    _cpp_ext.CUDA_HOME = CUDA_HOME
+    os.environ["CUDA_HOME"] = CUDA_HOME
+    os.environ["PATH"] = (
+        osp.join(CUDA_HOME, "bin") + os.pathsep + os.environ.get("PATH", "")
+    )
 
 CC_FLAGS = ["-std=c++20", "-O3", "-fPIC", "-Wunused-local-typedefs"]
 NVCC_FLAGS = [

@@ -13,7 +13,6 @@ requires-python = ">=3.10"
 dependencies = ["torch", "numpy"]
 
 [project.optional-dependencies]
-dev = ["pytest"]
 demo = [
     "open3d",
     "opencv-python-headless",
@@ -28,7 +27,22 @@ demo = [
 packages = ["ash"]
 zip-safe = false
 
-# The C++/CUDA extension is compiled against the torch, cmake, ninja and
-# pybind11 that are already installed in the environment.
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["unittests"]
+
 [tool.uv]
-no-build-isolation-package = ["ash"]
+# Rebuild the C++/CUDA extension only when its sources or build recipe change.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "setup.py" },
+    { file = "ash/src/**" },
+    { file = "ext/stdgpu/CMakeLists.txt" },
+]
+
+# Build `ash` in uv's isolated build environment, with the same torch that is
+# installed in the project environment.
+[tool.uv.extra-build-dependencies]
+ash = [{ requirement = "torch", match-runtime = true }]
