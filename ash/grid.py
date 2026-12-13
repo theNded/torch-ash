@@ -129,27 +129,56 @@ class SparseDenseGrid(ASHModule):
             Affected sparse/dense coordinates and indices
         """
         # TODO(wei): optimize for speed if necessary
+        empty_result = (
+            torch.empty((0, 1, self.in_dim), dtype=torch.int32, device=self.device),
+            self.cell_coords.view(1, -1, self.in_dim),
+            torch.empty((0, 1), dtype=torch.long, device=self.device),
+            self.cell_indices.view(1, -1),
+        )
+        if len(points) == 0:
+            return empty_result
+
         points = self.transform_world_to_cell(points)
 
         grid_coords = torch.floor(points / self.grid_dim).int()
         grid_coords = self.grids_in_bound(grid_coords)
+        if len(grid_coords) == 0:
+            return empty_result
 
         grid_nb_coord_offsets, _ = enumerate_neighbor_coord_offsets(
             self.in_dim, dilation, bidirectional=bidirectional, device=self.device
         )
-        grid_nb_coords = (grid_coords.view(-1, 1, 3) + grid_nb_coord_offsets).view(
-            -1, 3
+        grid_nb_coords = (
+            (grid_coords.view(-1, 1, self.in_dim) + grid_nb_coord_offsets)
+            .view(-1, self.in_dim)
+            .int()
         )
 
-        # No need to use a huge hash set due to the duplicates
-        hash_set = HashSet(key_dim=3, capacity=len(grid_coords), device=self.device)
+        # The dilated coordinates (many of them duplicated) are deduplicated
+        # by a hash set that must be able to hold all of them in the worst case.
+        hash_set = HashSet(
+            key_dim=self.in_dim,
+            capacity=max(len(grid_nb_coords), 1),
+            device=self.device,
+        )
         hash_set.insert(grid_nb_coords)
         unique_grid_coords = hash_set.keys()
         unique_grid_coords = self.grids_in_bound(unique_grid_coords)
+        if len(unique_grid_coords) == 0:
+            return empty_result
 
         self.engine.insert_keys(unique_grid_coords)
         grid_indices, masks = self.engine.find(unique_grid_coords)
-        assert masks.all()
+        if not masks.all():
+            raise RuntimeError(
+                f"Sparse grid capacity ({self.num_embeddings}) exceeded: "
+                f"{int((~masks).sum())} of {len(unique_grid_coords)} grids "
+                "could not be allocated."
+            )
+
+        # The active grids changed, so the cached neighbor tables (and anything
+        # derived from them) are stale.
+        self._invalidate_cache_()
 
         return (
             unique_grid_coords.view(-1, 1, self.in_dim),
@@ -157,6 +186,11 @@ class SparseDenseGrid(ASHModule):
             grid_indices.view(-1, 1),
             self.cell_indices.view(1, -1),
         )
+
+    def _invalidate_cache_(self) -> None:
+        """Drop everything derived from the set of active grids."""
+        self.grid_coords = None
+        self.lut_grid_nb2grid_idx = None
 
     # Geometry-based initialization
     def ray_init_(
@@ -324,24 +358,25 @@ class SparseDenseGrid(ASHModule):
         self,
         rays_o: torch.Tensor,
         rays_d: torch.Tensor,
-        rays_near: float,
-        rays_far: float,
+        rays_near: torch.Tensor,
+        rays_far: torch.Tensor,
         max_samples_per_ray: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample the sparse-dense grid along rays.
         Args:
             rays_o: (N, in_dim) tensor of ray origins
-            rays_d: (N, in_dim) tensor of ray directions
-            bbox_min: (in_dim,) min clipping box in 3d
-            bbox_max: (in_dim,) max clipping box in 3d
-            t_min: near clipping distance along ray
-            t_max: far clipping distance along ray
-            t_step: step size for sampling
+            rays_d: (N, in_dim) tensor of (normalized) ray directions
+            rays_near: (N,) near range per ray, e.g. from ray_find_near_far.
+                Rays with a negative near (missing the grid) get no sample.
+            rays_far: (N,) far range per ray
+            max_samples_per_ray: soft upper bound on samples per ray, controls
+                the sampling step
         Returns: (similar to nerfacc)
-            ray_indices: (M, 1) associated ray index per sample
-            t_near: (M, 1) near range of the interval per sample
-            t_far: (M, 1) far range of the interval per sample
-            ray_prefix_sum: (N + 1) prefix sum of the number of samples per ray
+            ray_indices: (M,) associated ray index per sample
+            t_near: (M,) near range of the interval per sample
+            t_far: (M,) far range of the interval per sample
+            ray_prefix_sum: (N,) inclusive prefix sum of the number of samples
+                per ray, i.e. ray i owns samples [prefix[i-1], prefix[i])
         Samples can be obtained by
             t = (t_near + t_far) / 2
             x = rays_o[ray_indices] + t * rays_d[ray_indices]
@@ -349,20 +384,28 @@ class SparseDenseGrid(ASHModule):
 
         Pseudo code:
         rgb, density = rgb_fn(x), density_fn(x)
+        start = torch.cat([ray_prefix_sum.new_zeros(1), ray_prefix_sum[:-1]])
         for i in range(N):
-            result_ray[i] = accumulate(rgb[ray_prefix_sum[i]:ray_prefix_sum[i + 1]],
-                                       density[ray_prefix_sum[i]:ray_prefix_sum[i + 1]])
+            result_ray[i] = accumulate(rgb[start[i]:ray_prefix_sum[i]],
+                                       density[start[i]:ray_prefix_sum[i]])
 
         Note in the backend, everything is using the unit of 1 cell size.
         """
         bbox_min, bbox_max = self.get_bbox()
 
+        rays_near = torch.as_tensor(rays_near, dtype=torch.float32, device=rays_o.device)
+        rays_far = torch.as_tensor(rays_far, dtype=torch.float32, device=rays_o.device)
+        if rays_near.ndim == 0:
+            rays_near = rays_near.expand(len(rays_o))
+        if rays_far.ndim == 0:
+            rays_far = rays_far.expand(len(rays_o))
+
         ray_indices, t_nears, t_fars, ray_prefix_sum = backend.ray_sample(
             self.engine.backend,
             self.transform_world_to_cell(rays_o),
             rays_d,
-            rays_near / self.cell_size,
-            rays_far / self.cell_size,
+            (rays_near / self.cell_size).reshape(-1),
+            (rays_far / self.cell_size).reshape(-1),
             self.transform_world_to_cell(bbox_min),
             self.transform_world_to_cell(bbox_max),
             max_samples_per_ray,
@@ -385,7 +428,18 @@ class SparseDenseGrid(ASHModule):
         t_max: float,
         t_step: float,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample the sparse-dense grid along rays."""
+        """Find the [near, far] range along each ray that covers the occupied
+        space, clipped to the bounding box of the grid and to [t_min, t_max].
+        Args:
+            rays_o: (N, in_dim) tensor of ray origins, can be outside the grid
+            rays_d: (N, in_dim) tensor of (normalized) ray directions
+            t_min: near clipping distance along ray
+            t_max: far clipping distance along ray
+            t_step: step size for sampling
+        Returns:
+            ray_nears: (N,) near distance, -1 if the ray hits no occupied grid
+            ray_fars: (N,) far distance, -1 if the ray hits no occupied grid
+        """
         bbox_min, bbox_max = self.get_bbox()
 
         ray_nears, ray_fars = backend.ray_find_near_far(
@@ -400,7 +454,12 @@ class SparseDenseGrid(ASHModule):
             float(self.grid_dim),
         )
 
-        return (ray_nears * self.cell_size, ray_fars * self.cell_size)
+        # Keep the -1 marker of missed rays intact
+        valid = ray_nears >= 0
+        return (
+            torch.where(valid, ray_nears * self.cell_size, ray_nears),
+            torch.where(valid, ray_fars * self.cell_size, ray_fars),
+        )
 
     def uniform_sample(
         self, num_samples: int, space: Literal["occupied", "empty"] = "occupied"
@@ -508,7 +567,11 @@ class SparseDenseGrid(ASHModule):
         output = backend.convolution_forward(
             inputs,
             weights,
-            torch.ones_like(inputs, dtype=bool),
+            torch.ones(
+                len(grid_indices) * self.num_cells_per_grid,
+                dtype=torch.bool,
+                device=inputs.device,
+            ),
             grid_indices,
             cell_indices,
             conv_lut_grid_nb2grid_idx,
@@ -593,12 +656,17 @@ class SparseDenseGrid(ASHModule):
             + grid_coord_offsets.view(1, -1, self.in_dim).int()
         ).view(-1, self.in_dim)
 
-        # (N*2**in_dim, ), (N*2**in_dim, )
-        active_grid_nb_indices, active_grid_nb_masks = self.engine.find(
-            active_grid_nb_coords
-        )
-        # Set not found neighbor indices to -1
-        active_grid_nb_indices[~active_grid_nb_masks] = -1
+        if len(active_grid_nb_coords) > 0:
+            # (N*2**in_dim, ), (N*2**in_dim, )
+            active_grid_nb_indices, active_grid_nb_masks = self.engine.find(
+                active_grid_nb_coords
+            )
+            # Set not found neighbor indices to -1
+            active_grid_nb_indices[~active_grid_nb_masks] = -1
+        else:
+            active_grid_nb_indices = torch.empty(
+                (0,), dtype=torch.long, device=self.device
+            )
 
         # Create a dense lookup table for sparse coords and neighbor indices
         grid_coords = torch.empty(
@@ -629,14 +697,12 @@ class SparseDenseGrid(ASHModule):
         self,
         tsdfs: torch.Tensor,
         weights: torch.Tensor,
-        color_fn: None,
-        normal_fn: None,
+        color_fn=None,
+        normal_fn=None,
         iso_value: float = 0.0,
         weight_thr: float = 1.0,
         vertices_only=False,
-    ) -> torch.Tensor:
-        import open3d as o3d
-
+    ):
         """Extract isosurface from the grid.
         Args:
             tsdfs: (num_embeddings, num_cells_per_grid) tensor of tsdfs
@@ -646,7 +712,16 @@ class SparseDenseGrid(ASHModule):
             sparse_neighbor_indices: (N, 2**3) tensor of sparse neighbor indices. -1 means no neighbor
             iso_value: iso value to extract surface
             weight_thr: weight threshold to consider a cell as occupied
+            color_fn: optional function mapping world positions to colors
+            normal_fn: optional function mapping world positions to normals
+        Returns:
+            an open3d tensor TriangleMesh (or PointCloud if vertices_only),
+            None if no surface is found.
         """
+        import open3d as o3d
+
+        tsdfs = tsdfs.contiguous()
+        weights = weights.contiguous()
 
         if self.grid_coords is None or self.lut_grid_nb2grid_idx is None:
             self.construct_grid_neighbor_lut_(radius=1, bidirectional=False)
@@ -759,9 +834,20 @@ class UnBoundedSparseDenseGrid(SparseDenseGrid):
         self.bbox_min = None
         self.bbox_max = None
 
+    def _invalidate_cache_(self) -> None:
+        super()._invalidate_cache_()
+        # The bounding box follows the active grids
+        self.bbox_min = None
+        self.bbox_max = None
+
     @torch.no_grad()
     def compute_bbox_(self):
         active_grid_coords, _ = self.engine.items()
+        if len(active_grid_coords) == 0:
+            raise RuntimeError(
+                "Cannot compute the bounding box of an empty grid, "
+                "call spatial_init_ first."
+            )
 
         self.bbox_min = active_grid_coords.min(dim=0, keepdim=True)[0]
         self.bbox_max = active_grid_coords.max(dim=0, keepdim=True)[0] + 1
@@ -824,6 +910,8 @@ class BoundedSparseDenseGrid(SparseDenseGrid):
         device: Optional[Union[str, torch.device]] = None,
     ):
         assert in_dim == 3, "Only 3D is supported now"
+        if device is None:
+            device = torch.device("cuda")
         super().__init__(in_dim, num_embeddings, embedding_dim, grid_dim, device)
 
         self.sparse_grid_dim = sparse_grid_dim
@@ -848,16 +936,31 @@ class BoundedSparseDenseGrid(SparseDenseGrid):
         # TODO(wei): contraction
 
     def grids_in_bound(self, grid_coords: torch.Tensor) -> torch.Tensor:
-        masks = ((grid_coords >= 0) * (grid_coords < self.sparse_grid_dim)).all(dim=-1)
+        masks = ((grid_coords >= 0) & (grid_coords < self.sparse_grid_dim)).all(dim=-1)
         return grid_coords[masks]
 
-    def dense_init_(self):
-        grid_coords = (
-            torch.stack(
-                torch.meshgrid(*[torch.arange(self.sparse_grid_dim)] * self.in_dim)
+    def dense_init_(self) -> None:
+        """Allocate every sparse grid of the bounding box."""
+        num_grids = self.sparse_grid_dim**self.in_dim
+        if num_grids > self.num_embeddings:
+            raise ValueError(
+                f"dense_init_ needs {num_grids} grids "
+                f"(sparse_grid_dim={self.sparse_grid_dim}), "
+                f"but only num_embeddings={self.num_embeddings} are available."
             )
+
+        grid_range = torch.arange(
+            self.sparse_grid_dim, dtype=torch.int32, device=self.device
+        )
+        grid_coords = (
+            torch.stack(torch.meshgrid(*[grid_range] * self.in_dim, indexing="ij"))
             .reshape(self.in_dim, -1)
-            .T.to(self.device)
+            .T.contiguous()
         )
 
         self.engine.insert_keys(grid_coords)
+        self._invalidate_cache_()
+
+
+# Spelling used by the README
+UnboundedSparseDenseGrid = UnBoundedSparseDenseGrid

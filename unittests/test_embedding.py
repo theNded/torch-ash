@@ -38,7 +38,7 @@ class TestEmbedding:
             output[self.capacity :], torch.zeros((1, 1), device=self.device)
         )
 
-    def _backward_block(self, key_dim, feat_dim, tol):
+    def _backward_block(self, key_dim, feat_dim, tol, path):
         embedding = HashEmbedding(key_dim, self.capacity, feat_dim, self.device)
 
         # test correctness with missing keys that should not pollute queries
@@ -79,12 +79,12 @@ class TestEmbedding:
 
         # Reproducible?
         state_dict = embedding.state_dict()
-        torch.save(state_dict, "test_embedding.pt")
+        torch.save(state_dict, path)
         del embedding
         del state_dict
 
         embedding = HashEmbedding(key_dim, self.capacity, feat_dim, self.device)
-        state_dict = torch.load("test_embedding.pt", map_location=self.device)
+        state_dict = torch.load(path, map_location=self.device)
         embedding.load_state_dict(state_dict)
 
         output = embedding(valid_keys)
@@ -117,9 +117,7 @@ class TestEmbedding:
         self._forward_block(2, 128)
         self._forward_block(3, 128)
 
-    def test_backward(self):
-        self._backward_block(1, 16, tol=1e-2)
-        self._backward_block(3, 128, tol=1e-2)
+    def test_backward(self, tmp_path):
+        self._backward_block(1, 16, tol=1e-2, path=tmp_path / "embedding.pt")
+        self._backward_block(3, 128, tol=1e-2, path=tmp_path / "embedding.pt")
 
-
-TestEmbedding().test_backward()

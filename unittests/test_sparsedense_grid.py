@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 import torch.nn as nn
 from ash import (
@@ -280,7 +281,13 @@ class TestSparseDenseGrid:
             rtol=1e-2,
         )
 
-    def _backward_backward_block(self, in_dim, embedding_dim, grid_dim):
+    def _backward_backward_block(
+        self, in_dim, embedding_dim, grid_dim, interpolation, num_queries=40
+    ):
+        """Check all the derivatives of the interpolation in double precision:
+        - gradcheck/gradgradcheck of the forward query w.r.t. embeddings and offsets
+        - gradcheck of the backward query (both outputs) w.r.t. z, embeddings
+          and offsets. Its derivatives are what an eikonal loss needs."""
         grid = SparseDenseGrid(
             in_dim=in_dim,
             num_embeddings=8,
@@ -297,37 +304,105 @@ class TestSparseDenseGrid:
             dim=-1,
         ).view(-1, 3)
         grid.spatial_init_(grid_coords, dilation=0)
-        torch.nn.init.uniform_(grid.embeddings, -1, 1)
+        grid.construct_grid_neighbor_lut_(radius=1, bidirectional=False)
 
-        grid_coords, cell_coords, grid_indices, cell_indices = grid.items()
-
-        # Must make sure that after perturbation, the query is still in the same cell
-        # Otherwise things could go wrong
-        eps = 1e-3
-        num_queries = 1000
+        # Queries stay in cells with all their 8 neighbors available
         query_cell_coords = torch.randint(
-            high=grid_dim * 2 - 1, size=(num_queries, in_dim), device=self.device
+            high=grid_dim * 2 - 1,
+            size=(num_queries, in_dim),
+            device=self.device,
+            dtype=torch.float64,
         )
-        query_cell_offsets = (
-            torch.rand(num_queries, in_dim, device=self.device)
-        ).clamp(2 * eps, 1 - 2 * eps)
-        query_positions = query_cell_coords + query_cell_offsets
-        query_positions.requires_grad_(True)
-        z = torch.rand_like(query_positions, dtype=torch.float64)
+        query_positions = query_cell_coords + torch.rand(
+            num_queries, in_dim, device=self.device, dtype=torch.float64
+        )
+        grid_indices, cell_indices, offsets, masks = grid.query(query_positions)
+        assert masks.all()
+        assert offsets.dtype == torch.float64
 
-        def grad2_embedding_fn(grid_embedding):
-            x = grid.transform_world_to_cell(query_positions)
+        embeddings = (
+            torch.empty_like(grid.embeddings, dtype=torch.float64)
+            .uniform_(-1, 1)
+            .requires_grad_(True)
+        )
+        offsets = offsets.detach().requires_grad_(True)
+        z = torch.rand(
+            num_queries, embedding_dim, device=self.device, dtype=torch.float64
+        ).requires_grad_(True)
 
-            grid_indices, cell_indices, offsets, masks = grid.query(x)
-            assert masks.all()
-            grid.construct_grid_neighbor_lut_(radius=1, bidirectional=False)
+        luts = (
+            grid.lut_grid_nb2grid_idx,
+            grid.lut_cell_nb2cell_idx,
+            grid.lut_cell_nb2grid_nb,
+        )
 
-            grad_embeddings, grad_offsets = SparseDenseGridQueryBackward.apply(
-                z,
-                grid_embedding,
+        def query_fn(embeddings, offsets):
+            return SparseDenseGridQuery.apply(
+                embeddings,
                 offsets,
                 grid_indices,
                 cell_indices,
+                masks,
+                *luts,
+                grid.grid_dim,
+                interpolation,
+            )
+
+        def query_backward_fn(z, embeddings, offsets):
+            return SparseDenseGridQueryBackward.apply(
+                z,
+                embeddings,
+                offsets,
+                grid_indices,
+                cell_indices,
+                masks,
+                *luts,
+                grid.grid_dim,
+                interpolation,
+            )
+
+        def query_backward_offsets_fn(z, embeddings, offsets):
+            return query_backward_fn(z, embeddings, offsets)[1]
+
+        def query_backward_embeddings_fn(z, embeddings, offsets):
+            return query_backward_fn(z, embeddings, offsets)[0]
+
+        tol = dict(eps=1e-6, atol=1e-5, rtol=1e-4)
+        # First order
+        assert torch.autograd.gradcheck(query_fn, (embeddings, offsets), **tol)
+        # Second order through autograd (uses SparseDenseGridQueryBackward)
+        assert torch.autograd.gradgradcheck(query_fn, (embeddings, offsets), **tol)
+
+        # Both outputs of the backward function, w.r.t. every input
+        assert torch.autograd.gradcheck(
+            query_backward_fn, (z, embeddings, offsets), **tol
+        )
+        # Each output on its own: only one upstream gradient is given
+        assert torch.autograd.gradcheck(
+            query_backward_offsets_fn, (z, embeddings, offsets), **tol
+        )
+        assert torch.autograd.gradcheck(
+            query_backward_embeddings_fn, (z, embeddings, offsets), **tol
+        )
+
+    def _double_precision_block(self):
+        """The kernels used to read float32 offsets even for float64 embeddings."""
+        grid = SparseDenseGrid(3, 8, 2, 2, device=self.device)
+        r = torch.arange(0, 2, dtype=torch.int, device=self.device)
+        coords = 2 * torch.stack(torch.meshgrid(r, r, r, indexing="ij"), -1).view(-1, 3)
+        grid.spatial_init_(coords, dilation=0)
+        grid.construct_grid_neighbor_lut_(radius=1, bidirectional=False)
+        emb32 = torch.rand_like(grid.embeddings)
+
+        x = torch.rand(100, 3, device=self.device) * 2 + 0.01
+        out = {}
+        for dtype in (torch.float32, torch.float64):
+            gi, ci, offsets, masks = grid.query(x.to(dtype))
+            out[dtype] = SparseDenseGridQuery.apply(
+                emb32.to(dtype),
+                offsets,
+                gi,
+                ci,
                 masks,
                 grid.lut_grid_nb2grid_idx,
                 grid.lut_cell_nb2cell_idx,
@@ -335,16 +410,8 @@ class TestSparseDenseGrid:
                 grid.grid_dim,
                 "linear",
             )
-            return grad_embeddings
-
-        # Only check grad_grad w.r.t. embeddings, as backward to offsets is not yet implemented
-        torch.autograd.gradcheck(
-            grad2_embedding_fn,
-            (grid.embeddings.double(),),
-            eps=1e-3,
-            atol=1e-3,
-            rtol=1e-3,
-        )
+            assert out[dtype].dtype == dtype
+        assert torch.allclose(out[torch.float32].double(), out[torch.float64], atol=1e-5)
 
     def test_init(self):
         self._init_block(in_dim=3, embedding_dim=1, grid_dim=4)
@@ -380,8 +447,47 @@ class TestSparseDenseGrid:
         self._forward_block(in_dim=3, embedding_dim=3, grid_dim=4)
         self._forward_block(in_dim=3, embedding_dim=3, grid_dim=8)
 
+    @pytest.mark.filterwarnings("ignore:Input #0 requires gradient")
     def test_backward(self):
         self._backward_block(in_dim=3, embedding_dim=2, grid_dim=1)
         self._backward_block(in_dim=3, embedding_dim=1, grid_dim=2)
         self._backward_block(in_dim=3, embedding_dim=4, grid_dim=4)
         self._backward_block(in_dim=3, embedding_dim=8, grid_dim=8)
+
+    def test_backward_backward(self):
+        for interpolation in ["linear", "smooth_step"]:
+            self._backward_backward_block(3, 2, 2, interpolation)
+            self._backward_backward_block(3, 1, 4, interpolation)
+            self._backward_backward_block(3, 3, 1, interpolation)
+
+    def test_double_precision(self):
+        self._double_precision_block()
+
+    def test_backward_backward_only_offsets(self):
+        """Typical eikonal setup: loss on d f / d x only. grad_embeddings of the
+        backward function is unused (None), the double backward must still
+        reach the embeddings and z."""
+        grid = SparseDenseGrid(3, 8, 2, 2, device=self.device)
+        r = torch.arange(0, 2, dtype=torch.int, device=self.device)
+        coords = 2 * torch.stack(torch.meshgrid(r, r, r, indexing="ij"), -1).view(-1, 3)
+        grid.spatial_init_(coords, dilation=0)
+        nn.init.uniform_(grid.embeddings, -1, 1)
+
+        x = (torch.rand(64, 3, device=self.device) * 2).requires_grad_(True)
+        y, masks = grid(x, interpolation="smooth_step")
+        assert masks.all()
+        (grad_x,) = torch.autograd.grad(y.sum(), x, create_graph=True)
+        loss = ((grad_x.norm(dim=-1) - 1) ** 2).mean()
+        loss.backward()
+        assert grid.embeddings.grad is not None
+        assert torch.isfinite(grid.embeddings.grad).all()
+        assert grid.embeddings.grad.abs().sum() > 0
+
+    def test_empty_query(self):
+        grid = SparseDenseGrid(3, 8, 2, 2, device=self.device)
+        grid.spatial_init_(torch.zeros(1, 3, device=self.device), dilation=1)
+        x = torch.empty(0, 3, device=self.device, requires_grad=True)
+        with pytest.warns(UserWarning, match="empty keys"):
+            y, masks = grid(x, interpolation="smooth_step")
+        assert y.shape == (0, 2) and masks.shape == (0,)
+        y.sum().backward()

@@ -189,6 +189,10 @@ class SparseDenseGridQueryBackward(torch.autograd.Function):
         )
         ctx.grid_dim = grid_dim
         ctx.interpolation = interpolation
+        # Often only one of the two outputs is used downstream (e.g. only
+        # grad_offsets for an eikonal loss). Receive None for the unused one
+        # instead of a zero tensor, so the kernel can skip its terms.
+        ctx.set_materialize_grads(False)
 
         grad_embeddings, grad_offsets = backend.query_backward_forward(
             z,
@@ -212,27 +216,24 @@ class SparseDenseGridQueryBackward(torch.autograd.Function):
     ):
         """Backward pass of the backward function.
         When a gradient is computed in by the backward's forward pass and used to compute a loss, its gradient
-        need to be properly back propagated back to embeddings and offsets.
+        need to be properly back propagated back to z, embeddings and offsets.
 
         Args:
-            z: (num_queries, embedding_dim) gradient of the output w.r.t. y
-            grad_grad_embeddings: (num_embeddings, cells_per_grid, embedding_dim) gradient of the embeddings
-            grad_grad_offsets: (num_queries, 3)
+            grad_grad_embeddings: (num_embeddings, cells_per_grid, embedding_dim) upstream gradient
+                w.r.t. grad_embeddings, or None if unused (passed as an empty tensor to the kernel)
+            grad_grad_offsets: (num_queries, 3) upstream gradient w.r.t. grad_offsets, or None if unused
 
-            Let
-                w1 = grad_embeddings[i] = z * weight(offset)[i], grad_w1 = grad_grad_embeddings[i]
-                w2 = grad_offsets = (z * embeddings[i]) * grad_weight(offset)[i], grad_w2 = grad_grad_offsets
+            Let (per query, over its 8 neighbors i, with e_i the embedding and w_i = weight(offset)[i])
+                w1[i] = grad_embeddings[i] = w_i * z,                  grad_w1 = grad_grad_embeddings[i]
+                w2    = grad_offsets = sum_i <z, e_i> * grad_w_i,      grad_w2 = grad_grad_offsets
+            where grad_w_i = d w_i / d offset.
 
-        TODO: now grad_grad_embeddings is not used. If feature-grid regularization is needed,
-        we need to add it back. Now we safely ignore grad_w1.
-        TODO: at current, grad_offsets are skipped as offsets are not optimized.
-            Then we have
-                grad_z = grad_w1 * dw1/dz + grad_w2 * dw2/dz = grad_w2 * dw2/dz
-                       = (grad_w2 * grad_weight(offset)[i]) * embeddings[i] => (num_queries, embedding_dim)
-                grad_embeddings[i] = grad_w2 * dw1/dembeddings[i]
-                                   = (grad_w2  * grad_weight(offset)[i]) * z => (1, num_embeddings)
-                grad_offsets = grad_w2 * dw2/doffsets
-                             = (z * embeddings[i]) * grad_w2 * hessian_weight(offset)[i] => (1, 3)
+            Then
+                grad_z[k]   = sum_i w_i * grad_w1[i][k]                (from w1)
+                            + sum_i <grad_w2, grad_w_i> * e_i[k]       (from w2)
+                grad_e_i    = <grad_w2, grad_w_i> * z                  (only w2 depends on embeddings)
+                grad_offset = sum_i <grad_w1[i], z> * grad_w_i
+                            + sum_i <z, e_i> * (H_i @ grad_w2)         (H_i: hessian of w_i w.r.t. offset)
 
         Returns:
             grad_z: (num_queries, embedding_dim) gradient of the output w.r.t. z
@@ -251,6 +252,12 @@ class SparseDenseGridQueryBackward(torch.autograd.Function):
             lut_cell_nb2cell_idx,
             lut_cell_nb2grid_nb,
         ) = ctx.saved_tensors
+
+        # An empty tensor tells the kernel that this upstream gradient is unused
+        if grad_grad_embeddings is None:
+            grad_grad_embeddings = embeddings.new_empty(0)
+        if grad_grad_offsets is None:
+            grad_grad_offsets = embeddings.new_empty(0)
 
         grad_z, grad_embeddings, grad_offsets = backend.query_backward_backward(
             grad_grad_embeddings,
@@ -271,7 +278,7 @@ class SparseDenseGridQueryBackward(torch.autograd.Function):
         return (
             grad_z,
             grad_embeddings,
-            None,
+            grad_offsets,
             None,
             None,
             None,

@@ -10,7 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Wei Dong", email = "weidong@andrew.cmu.edu" }]
 requires-python = ">=3.10"
-dependencies = ["torch", "numpy", "einops"]
+dependencies = ["torch", "numpy"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

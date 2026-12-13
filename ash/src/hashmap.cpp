@@ -44,4 +44,4 @@ std::pair<at::Tensor, at::Tensor> HashMap::items() { return impl_->items(); }
 
 int64_t HashMap::size() { return impl_->size(); }
 
-at::Device HashMap::device() { return impl_->device(); }
+at::Device HashMap::device() const { return impl_->device(); }

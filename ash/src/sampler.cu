@@ -4,6 +4,13 @@
 #include "minivec.h"
 #include "sampler.h"
 
+namespace {
+// Kernels reinterpret the buffers as packed float32 vectors.
+inline at::Tensor to_float_contiguous(const at::Tensor& t) {
+    return t.to(t.device(), torch::kFloat32).contiguous();
+}
+}  // namespace
+
 __global__ void ray_find_near_far_kernel(
         stdgpu::unordered_map<MiniVec<int, 3>,
                               int,
@@ -31,38 +38,66 @@ __global__ void ray_find_near_far_kernel(
     auto ray_o = ray_origins[idx];
     auto ray_d = ray_directions[idx];
 
-    const float cell2grid_multiplier = 1.0 / grid2cell_multiplier;
-    const float t_grid_step = grid2cell_multiplier * 0.5;
+    const float cell2grid_multiplier = 1.0f / grid2cell_multiplier;
+    const float t_grid_step = grid2cell_multiplier * 0.5f;
+
+    // Analytic ray-AABB slab intersection [t_box_near, t_box_far]. The ray
+    // origin may well be outside of the box (e.g. a camera), in which case the
+    // march has to start at the box entry instead of at t_min.
+    float t_box_near = -INFINITY;
+    float t_box_far = INFINITY;
+    bool hit = true;
+    for (int d = 0; d < 3; ++d) {
+        const float o = ray_o[d];
+        const float dir = ray_d[d];
+        if (fabsf(dir) < 1e-12f) {
+            // Parallel to this slab: either always inside or never inside
+            if (o < xyz_min[d] || o > xyz_max[d]) {
+                hit = false;
+            }
+            continue;
+        }
+        const float inv = 1.0f / dir;
+        float t0 = (xyz_min[d] - o) * inv;
+        float t1 = (xyz_max[d] - o) * inv;
+        if (t0 > t1) {
+            const float tmp = t0;
+            t0 = t1;
+            t1 = tmp;
+        }
+        t_box_near = fmaxf(t_box_near, t0);
+        t_box_far = fminf(t_box_far, t1);
+    }
+
+    const float t_start = fmaxf(t_min, t_box_near);
+    const float t_end = fminf(t_max, t_box_far);
+    if (!hit || !(t_start < t_end)) {
+        ray_nears[idx] = -1;
+        ray_fars[idx] = -1;
+        return;
+    }
 
     float near = -1;
-    float far = t_max;
-    float t = t_min;
+    float far = -1;
+    float t = t_start;
 
     // Coarse estimate
-    while (t < t_max) {
+    while (t < t_end) {
         auto xyz_cell = ray_o + t * ray_d;
-
-        // Bound check
-        bool in_bound = true;
-        for (int d = 0; d < 3; ++d) {
-            in_bound = in_bound &&
-                       (xyz_cell[d] >= xyz_min[d] && xyz_cell[d] <= xyz_max[d]);
-        }
-        if (!in_bound) break;
 
         // Empty check
         auto xyz_grid = floor((xyz_cell * cell2grid_multiplier)).cast<int>();
         auto it = map.find(xyz_grid);
-        if (it == map.end()) {
-            t += t_grid_step;
-            continue;
+        if (it != map.end()) {
+            // Valid sample exists. The first hit fixes near (with a margin of
+            // one half grid); every later hit only pushes far.
+            // If this branch is never reached, near/far stay -1, indicating no
+            // valid sample exists along this ray.
+            if (near < 0) {
+                near = fmaxf(t - t_grid_step, t_start);
+            }
+            far = fminf(t + t_grid_step, t_end);
         }
-
-        // Valid sample exists -- assign near
-        // If this line is never reached, mark near as -1, indicating no
-        // valid sample exists along this ray.
-        near = (near < 0) ? t : max(near - t_grid_step, t_min);
-        far = min(t + t_grid_step, t_max);
 
         t += t_grid_step;
     }
@@ -98,9 +133,16 @@ std::tuple<at::Tensor, at::Tensor> ray_find_near_far(
     stdgpu::unordered_map<key_t, int, hash_t, eq_t> map =
             hashmap_impl->backend_;
 
+    TORCH_CHECK(ray_origins.is_cuda(), "ray_origins must be a CUDA tensor");
+    TORCH_CHECK(ray_origins.dim() == 2 && ray_origins.size(1) == 3,
+                "ray_origins must have shape (N, 3)");
+    TORCH_CHECK(ray_directions.sizes() == ray_origins.sizes(),
+                "ray_directions must have the same shape as ray_origins");
+    TORCH_CHECK(hashmap.device() == ray_origins.device(),
+                "hashmap and rays must be on the same device");
+    c10::cuda::CUDAGuard device_guard(ray_origins.device());
+
     int len = ray_origins.size(0);
-    int block_size = 1024;
-    int grid_size = (len + block_size - 1) / block_size;
 
     auto float_options = at::TensorOptions()
                                  .dtype(torch::kFloat32)
@@ -108,11 +150,25 @@ std::tuple<at::Tensor, at::Tensor> ray_find_near_far(
 
     at::Tensor ray_nears = at::zeros({len}, float_options);
     at::Tensor ray_fars = at::zeros({len}, float_options);
-    ray_find_near_far_kernel<<<block_size, grid_size>>>(
-            map, static_cast<MiniVec<float, 3>*>(ray_origins.data_ptr()),
-            static_cast<MiniVec<float, 3>*>(ray_directions.data_ptr()),
-            static_cast<MiniVec<float, 3>*>(bbox_min.data_ptr()),
-            static_cast<MiniVec<float, 3>*>(bbox_max.data_ptr()),
+    if (len == 0) {
+        return std::make_tuple(ray_nears, ray_fars);
+    }
+
+    const auto origins_c = to_float_contiguous(ray_origins);
+    const auto directions_c = to_float_contiguous(ray_directions);
+    const auto bbox_min_c = to_float_contiguous(bbox_min);
+    const auto bbox_max_c = to_float_contiguous(bbox_max);
+    TORCH_CHECK(bbox_min_c.numel() == 3 && bbox_max_c.numel() == 3,
+                "bbox_min and bbox_max must have 3 elements");
+
+    int block_size = 256;
+    int grid_size = (len + block_size - 1) / block_size;
+
+    ray_find_near_far_kernel<<<grid_size, block_size>>>(
+            map, static_cast<MiniVec<float, 3>*>(origins_c.data_ptr()),
+            static_cast<MiniVec<float, 3>*>(directions_c.data_ptr()),
+            static_cast<MiniVec<float, 3>*>(bbox_min_c.data_ptr()),
+            static_cast<MiniVec<float, 3>*>(bbox_max_c.data_ptr()),
             ray_nears.data_ptr<float>(), ray_fars.data_ptr<float>(), t_min,
             t_max, t_step, grid2cell_multiplier, len);
     C10_CUDA_CHECK(cudaDeviceSynchronize());
@@ -129,8 +185,6 @@ __global__ void ray_sample_count_kernel(
         const MiniVec<float, 3>* ray_directions,
         const float* ray_nears,
         const float* ray_fars,
-        const MiniVec<float, 3>* bbox_min,
-        const MiniVec<float, 3>* bbox_max,
         int64_t* ray_sample_counts,  // temporary
         int64_t* ray_indices,
         float* t_nears,
@@ -144,25 +198,10 @@ __global__ void ray_sample_count_kernel(
         return;
     }
 
-    auto xyz_min = bbox_min[0];
-    auto xyz_max = bbox_max[0];
-
     auto ray_o = ray_origins[idx];
     auto ray_d = ray_directions[idx];
     auto ray_near = ray_nears[idx];
     auto ray_far = ray_fars[idx];
-
-    const float cell2grid_multiplier = 1.0 / grid2cell_multiplier;
-
-    const float t_step = max(0.7, (ray_far - ray_near) / max_samples_per_ray);
-    // printf("t_step: %f\n", t_step);
-
-    const float t_cell_step = t_step;
-    const float t_grid_step = t_step * grid2cell_multiplier;
-
-    float t = ray_near;
-    float t_near = ray_near;
-    int local_count = 0;
 
     bool allocation_pass = (ray_sample_counts != nullptr);
     bool assignment_pass = (ray_indices != nullptr) && (t_nears != nullptr) &&
@@ -175,7 +214,29 @@ __global__ void ray_sample_count_kernel(
         return;
     }
 
-    int start = -1, end = -1;
+    // Rays that never touch the grid (near < 0, marked by ray_find_near_far)
+    // or have an empty/invalid range contribute no samples. The counts are
+    // zero-initialized, so there is nothing to write for them.
+    if (!(ray_near >= 0 && ray_near < ray_far)) {
+        return;
+    }
+
+    const float cell2grid_multiplier = 1.0f / grid2cell_multiplier;
+
+    const float t_step =
+            fmaxf(0.7f, (ray_far - ray_near) / (float)max_samples_per_ray);
+
+    const float t_cell_step = t_step;
+    // Skip empty space by (at most) half a grid, so that no grid can be
+    // jumped over entirely even with large sample steps.
+    const float t_grid_step =
+            fminf(t_step * grid2cell_multiplier, grid2cell_multiplier * 0.5f);
+
+    float t = ray_near;
+    float t_near = ray_near;
+    int local_count = 0;
+
+    int64_t start = -1, end = -1;
     if (assignment_pass) {
         start = (idx == 0) ? 0 : prefix_sum_ray_sample_counts[idx - 1];
         end = prefix_sum_ray_sample_counts[idx];
@@ -188,7 +249,10 @@ __global__ void ray_sample_count_kernel(
         auto xyz_grid = floor((xyz_cell * cell2grid_multiplier)).cast<int>();
         auto it = map.find(xyz_grid);
         if (it == map.end()) {
+            // Restart the interval after the empty gap, so that the next
+            // occupied sample does not span empty space.
             t += t_grid_step;
+            t_near = t;
         } else {
             t += t_cell_step;
             if (assignment_pass) {
@@ -242,13 +306,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> ray_sample(
     stdgpu::unordered_map<key_t, int, hash_t, eq_t> map =
             hashmap_impl->backend_;
 
-    int len = ray_origins.size(0);
-    int block_size = 1024;
-    int grid_size = (len + block_size - 1) / block_size;
+    TORCH_CHECK(ray_origins.is_cuda(), "ray_origins must be a CUDA tensor");
+    TORCH_CHECK(ray_origins.dim() == 2 && ray_origins.size(1) == 3,
+                "ray_origins must have shape (N, 3)");
+    TORCH_CHECK(ray_directions.sizes() == ray_origins.sizes(),
+                "ray_directions must have the same shape as ray_origins");
+    TORCH_CHECK(hashmap.device() == ray_origins.device(),
+                "hashmap and rays must be on the same device");
+    TORCH_CHECK(max_samples_per_ray > 0, "max_samples_per_ray must be > 0");
+    c10::cuda::CUDAGuard device_guard(ray_origins.device());
 
-    auto int32_options = at::TensorOptions()
-                                 .dtype(torch::kInt32)
-                                 .device(ray_origins.device());
+    int len = ray_origins.size(0);
+
     auto int64_options = at::TensorOptions()
                                  .dtype(torch::kInt64)
                                  .device(ray_origins.device());
@@ -256,13 +325,33 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> ray_sample(
                                  .dtype(torch::kFloat32)
                                  .device(ray_origins.device());
 
+    if (len == 0) {
+        return std::make_tuple(at::zeros({0}, int64_options),
+                               at::zeros({0}, float_options),
+                               at::zeros({0}, float_options),
+                               at::zeros({0}, int64_options));
+    }
+
+    const auto origins_c = to_float_contiguous(ray_origins);
+    const auto directions_c = to_float_contiguous(ray_directions);
+    const auto nears_c = to_float_contiguous(ray_nears);
+    const auto fars_c = to_float_contiguous(ray_fars);
+    TORCH_CHECK(nears_c.numel() == len && fars_c.numel() == len,
+                "ray_nears and ray_fars must have one entry per ray");
+
+    int block_size = 256;
+    int grid_size = (len + block_size - 1) / block_size;
+
+    // bbox_min / bbox_max are accepted for API compatibility. The ranges are
+    // already clipped to the box by ray_find_near_far.
+    (void)bbox_min;
+    (void)bbox_max;
+
     at::Tensor ray_sample_counts = at::zeros({len}, int64_options);
-    ray_sample_count_kernel<<<block_size, grid_size>>>(
-            map, static_cast<MiniVec<float, 3>*>(ray_origins.data_ptr()),
-            static_cast<MiniVec<float, 3>*>(ray_directions.data_ptr()),
-            ray_nears.data_ptr<float>(), ray_fars.data_ptr<float>(),
-            static_cast<MiniVec<float, 3>*>(bbox_min.data_ptr()),
-            static_cast<MiniVec<float, 3>*>(bbox_max.data_ptr()),
+    ray_sample_count_kernel<<<grid_size, block_size>>>(
+            map, static_cast<MiniVec<float, 3>*>(origins_c.data_ptr()),
+            static_cast<MiniVec<float, 3>*>(directions_c.data_ptr()),
+            nears_c.data_ptr<float>(), fars_c.data_ptr<float>(),
             ray_sample_counts.data_ptr<int64_t>(), nullptr, nullptr, nullptr,
             nullptr, max_samples_per_ray, grid2cell_multiplier, len);
     C10_CUDA_CHECK(cudaDeviceSynchronize());
@@ -271,18 +360,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> ray_sample(
 
     int64_t total_count =
             prefix_sum_ray_sample_counts.index({-1}).item<int64_t>();
-    // std::cout << "total samples: " << total_count;
 
     at::Tensor ray_indices = at::zeros({total_count}, int64_options);
     at::Tensor t_nears = at::zeros({total_count}, float_options);
     at::Tensor t_fars = at::zeros({total_count}, float_options);
+    if (total_count == 0) {
+        return std::make_tuple(ray_indices, t_nears, t_fars,
+                               prefix_sum_ray_sample_counts);
+    }
 
-    ray_sample_count_kernel<<<block_size, grid_size>>>(
-            map, static_cast<MiniVec<float, 3>*>(ray_origins.data_ptr()),
-            static_cast<MiniVec<float, 3>*>(ray_directions.data_ptr()),
-            ray_nears.data_ptr<float>(), ray_fars.data_ptr<float>(),
-            static_cast<MiniVec<float, 3>*>(bbox_min.data_ptr()),
-            static_cast<MiniVec<float, 3>*>(bbox_max.data_ptr()), nullptr,
+    ray_sample_count_kernel<<<grid_size, block_size>>>(
+            map, static_cast<MiniVec<float, 3>*>(origins_c.data_ptr()),
+            static_cast<MiniVec<float, 3>*>(directions_c.data_ptr()),
+            nears_c.data_ptr<float>(), fars_c.data_ptr<float>(), nullptr,
             ray_indices.data_ptr<int64_t>(), t_nears.data_ptr<float>(),
             t_fars.data_ptr<float>(),
             prefix_sum_ray_sample_counts.data_ptr<int64_t>(),

@@ -55,7 +55,7 @@ public:
     // Return active_keys and active_indices
     std::pair<at::Tensor, at::Tensor> items();
     int64_t size();
-    at::Device device();
+    at::Device device() const;
 
     std::shared_ptr<HashMapImpl> impl_;
 };

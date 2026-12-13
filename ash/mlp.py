@@ -28,7 +28,6 @@ import math
 import torch
 from torch import nn
 import torch.nn.functional as F
-from einops import rearrange
 import numpy as np
 
 
@@ -137,7 +136,7 @@ class SirenNet(nn.Module):
             x = layer(x)
 
             if exists(mod):
-                x *= rearrange(mod, "d -> () d")
+                x = x * mod.unsqueeze(0)
 
         return self.last_layer(x)
 
@@ -168,6 +167,11 @@ SOFTWARE.
 Modified from
 https://github.com/bennyguo/instant-nsr-pl/blob/main/models/network_utils.py
 """
+
+
+def trunc_exp(x):
+    """exp with the input clamped to avoid overflow in half/float32."""
+    return torch.exp(x.clamp(-15, 15))
 
 
 def get_activation(name):
@@ -275,7 +279,7 @@ class MLP(nn.Module):
             torch.nn.init.kaiming_uniform_(layer.weight, nonlinearity="relu")
 
         if self.weight_norm:
-            layer = nn.utils.weight_norm(layer)
+            layer = nn.utils.parametrizations.weight_norm(layer)
         return layer
 
     def make_activation(self):

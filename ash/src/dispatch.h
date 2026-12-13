@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "minivec.h"
 
@@ -117,9 +118,21 @@ public:
 #pragma unroll
 #endif
         for (int i = 0; i < N; ++i) {
-            hash ^= static_cast<uint64_t>(key[i]);
+            // Zero-extend through the unsigned type of the same width; casting
+            // a negative int directly to uint64_t would sign-extend.
+            hash ^= static_cast<uint64_t>(
+                    static_cast<std::make_unsigned_t<T>>(key[i]));
             hash *= UINT64_C(1099511628211);
         }
+
+        // splitmix64 / MurmurHash3 avalanche finalizer. FNV-1a alone leaves
+        // regular integer grids clustered in the low/high bits, which breaks
+        // stdgpu's Fibonacci bucket mapping.
+        hash ^= hash >> 30;
+        hash *= UINT64_C(0xbf58476d1ce4e5b9);
+        hash ^= hash >> 27;
+        hash *= UINT64_C(0x94d049bb133111eb);
+        hash ^= hash >> 31;
         return hash;
     }
 };

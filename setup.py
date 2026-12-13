@@ -20,6 +20,9 @@ NVCC_FLAGS = [
     "-Xcompiler=-fno-gnu-unique,-fPIC",
     "--expt-relaxed-constexpr",
     "--expt-extended-lambda",
+    # torch's headers use "module" as an identifier, which nvcc flags with
+    # warning #3189-D on every translation unit.
+    "-diag-suppress=3189",
 ]
 
 include_dirs = [

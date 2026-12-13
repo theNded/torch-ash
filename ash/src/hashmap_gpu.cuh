@@ -1,5 +1,10 @@
 #include <c10/cuda/CUDAException.h>
-#include <thrust/device_vector.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <thrust/copy.h>
+#include <thrust/device_ptr.h>
+#include <thrust/transform.h>
+
+#include <algorithm>
 
 #include <stdgpu/unordered_map.cuh>
 
@@ -9,14 +14,17 @@
 struct HeapContext {
     int* heap_counter;
     int* heap;
+    int capacity;  // number of slots in `heap`, guards against over-insertion
 };
 
 // External to avoid constructor on kernel
 inline HeapContext construct_heap_ctx(at::Tensor& heap_counter,
-                                      at::Tensor& heap) {
+                                      at::Tensor& heap,
+                                      int64_t capacity) {
     HeapContext ctx;
     ctx.heap_counter = heap_counter.data_ptr<int>();
     ctx.heap = heap.data_ptr<int>();
+    ctx.capacity = static_cast<int>(capacity);
     return ctx;
 }
 
@@ -34,6 +42,7 @@ struct ValueContext {
 
 template <typename Blob>
 void destruct_value_ctx(ValueContext<Blob> ctx) {
+    C10_CUDA_CHECK(cudaFree(ctx.value_blob_sizes));
     C10_CUDA_CHECK(cudaFree(ctx.value_ptrs));
     C10_CUDA_CHECK(cudaFree(ctx.external_value_ptrs));
 }
@@ -52,8 +61,14 @@ ValueContext<Blob> construct_value_ctx(
     C10_CUDA_CHECK(
             cudaMalloc(&ctx.external_value_ptrs, ctx.n_values * sizeof(Blob*)));
 
-    thrust::device_vector<int64_t> blob_size_vec = value_blob_sizes;
-    ctx.value_blob_sizes = thrust::raw_pointer_cast(blob_size_vec.data());
+    // Owned by the context (released in destruct_value_ctx). A local
+    // thrust::device_vector would be freed on return and leave the kernel with
+    // a dangling pointer.
+    C10_CUDA_CHECK(cudaMalloc(&ctx.value_blob_sizes,
+                              ctx.n_values * sizeof(int64_t)));
+    C10_CUDA_CHECK(cudaMemcpy(ctx.value_blob_sizes, value_blob_sizes.data(),
+                              ctx.n_values * sizeof(int64_t),
+                              cudaMemcpyHostToDevice));
 
     std::vector<Blob*> value_ptrs, external_value_ptrs;
     for (auto kv : values) {
@@ -65,12 +80,13 @@ ValueContext<Blob> construct_value_ctx(
         external_value_ptrs.push_back((Blob*)external_tensor.data_ptr());
     }
 
-    thrust::device_ptr<Blob*> ctx_value_ptr(ctx.value_ptrs);
-    thrust::copy(value_ptrs.begin(), value_ptrs.end(), ctx_value_ptr);
-
-    thrust::device_ptr<Blob*> ctx_external_value_ptr(ctx.external_value_ptrs);
-    thrust::copy(external_value_ptrs.begin(), external_value_ptrs.end(),
-                 ctx_external_value_ptr);
+    C10_CUDA_CHECK(cudaMemcpy(ctx.value_ptrs, value_ptrs.data(),
+                              ctx.n_values * sizeof(Blob*),
+                              cudaMemcpyHostToDevice));
+    C10_CUDA_CHECK(cudaMemcpy(ctx.external_value_ptrs,
+                              external_value_ptrs.data(),
+                              ctx.n_values * sizeof(Blob*),
+                              cudaMemcpyHostToDevice));
 
     return ctx;
 }
@@ -121,20 +137,33 @@ public:
                    at::Tensor& heap,
                    c10::Device device)
         : HashMapImpl(key_dim, capacity, heap, device) {
+        c10::cuda::CUDAGuard device_guard(device);
         allocate(capacity_);
     }
 
-    ~HashMapGPUImpl() { free(); }
+    ~HashMapGPUImpl() {
+        c10::cuda::CUDAGuard device_guard(device());
+        free();
+    }
 
     void allocate(int64_t capacity) {
+        // stdgpu only reserves a limited number of excess (collision) slots
+        // per table, which overflows when the table is filled close to 100%
+        // ("Associated bucket and excess list full") and silently drops keys.
+        // Keep the external heap/embeddings at `capacity` and give the hash
+        // table backing a load factor <= 0.5.
+        const int64_t backend_capacity =
+                std::max<int64_t>(capacity * 2, kMinBackendCapacity);
         backend_ =
                 stdgpu::unordered_map<Key, int, Hash, Eq>::createDeviceObject(
-                        capacity);
+                        backend_capacity);
     }
     void free() {
         stdgpu::unordered_map<Key, int, Hash, Eq>::destroyDeviceObject(
                 backend_);
     }
+
+    static constexpr int64_t kMinBackendCapacity = 1024;
 
     std::pair<at::Tensor, at::Tensor> find(const at::Tensor& keys) override;
 
@@ -180,6 +209,7 @@ __global__ void find_kernel(stdgpu::unordered_map<Key, int, Hash, Eq> map,
 template <typename Key, typename Hash, typename Eq>
 std::pair<at::Tensor, at::Tensor> HashMapGPUImpl<Key, Hash, Eq>::find(
         const at::Tensor& keys) {
+    c10::cuda::CUDAGuard device_guard(device());
     int count = keys.size(0);
 
     // Return
@@ -190,6 +220,9 @@ std::pair<at::Tensor, at::Tensor> HashMapGPUImpl<Key, Hash, Eq>::find(
 
     at::Tensor indices = at::zeros({count}, index_options);
     at::Tensor masks = at::zeros({count}, mask_options);
+    if (count == 0) {
+        return std::make_pair(indices, masks);
+    }
 
     int threads = 128;
     int blocks = (count + threads - 1) / threads;
@@ -224,6 +257,12 @@ __global__ void insert_kernel(stdgpu::unordered_map<Key, int, Hash, Eq> map,
     // If success, change the iterator and provide the actual index
     if (res.second) {
         int top = atomicAdd(ctx.heap_counter, 1);
+        if (top >= ctx.capacity) {
+            // Out of capacity: roll back instead of reading out of the heap.
+            atomicSub(ctx.heap_counter, 1);
+            map.erase(key);
+            return;
+        }
         int idx = ctx.heap[top];
 
         // Update from the dummy index
@@ -233,12 +272,14 @@ __global__ void insert_kernel(stdgpu::unordered_map<Key, int, Hash, Eq> map,
 
 template <typename Key, typename Hash, typename Eq>
 void HashMapGPUImpl<Key, Hash, Eq>::insert_keys(const at::Tensor& keys) {
+    c10::cuda::CUDAGuard device_guard(device());
     int count = keys.size(0);
+    if (count == 0) return;
 
     int threads = 128;
     int blocks = (count + threads - 1) / threads;
 
-    auto heap_ctx = construct_heap_ctx(heap_counter_, heap_);
+    auto heap_ctx = construct_heap_ctx(heap_counter_, heap_, capacity_);
     auto keys_ptr = static_cast<const Key*>(keys.data_ptr());
 
     insert_kernel<Key, Hash, Eq>
@@ -263,6 +304,13 @@ __global__ void insert_kernel(stdgpu::unordered_map<Key, int, Hash, Eq> map,
     // If success, change the iterator and provide the actual index
     if (res.second) {
         int top = atomicAdd(heap_ctx.heap_counter, 1);
+        if (top >= heap_ctx.capacity) {
+            // Out of capacity: roll back instead of reading/writing out of
+            // the heap and the external values.
+            atomicSub(heap_ctx.heap_counter, 1);
+            map.erase(key);
+            return;
+        }
         int idx = heap_ctx.heap[top];
 
         // Copy/reset non-templated value in buffer
@@ -287,12 +335,14 @@ void HashMapGPUImpl<Key, Hash, Eq>::insert(
         const at::Tensor& keys,
         const std::unordered_map<std::string, at::Tensor>& values,
         const std::unordered_map<std::string, at::Tensor>& external_values) {
+    c10::cuda::CUDAGuard device_guard(device());
     int count = keys.size(0);
+    if (count == 0) return;
 
     int threads = 128;
     int blocks = (count + threads - 1) / threads;
 
-    auto heap_ctx = construct_heap_ctx(heap_counter_, heap_);
+    auto heap_ctx = construct_heap_ctx(heap_counter_, heap_, capacity_);
 
     auto result = get_max_blob_size(values, external_values);
     int64_t shared_blob_size = result.first;
@@ -326,23 +376,27 @@ __global__ void erase_kernel(stdgpu::unordered_map<Key, int, Hash, Eq> map,
     bool flag = (iter != map.end());
 
     if (flag) {  // found
+        // Read the value BEFORE erasing: the iterator is invalid afterwards.
+        const int val = iter->second;
         flag = map.erase(key);
         if (flag) {  // success (could fail if duplicates are erased
-                     // simultaneously)
+                     // simultaneously); only then recycle the slot
             int top = atomicSub(ctx.heap_counter, 1);
-            ctx.heap[top - 1] = iter->second;
+            ctx.heap[top - 1] = val;
         }
     }
 }
 
 template <typename Key, typename Hash, typename Eq>
 void HashMapGPUImpl<Key, Hash, Eq>::erase(const at::Tensor& keys) {
+    c10::cuda::CUDAGuard device_guard(device());
     int count = keys.size(0);
+    if (count == 0) return;
 
     int threads = 128;
     int blocks = (count + threads - 1) / threads;
 
-    auto ctx = construct_heap_ctx(heap_counter_, heap_);
+    auto ctx = construct_heap_ctx(heap_counter_, heap_, capacity_);
     auto keys_ptr = static_cast<const Key*>(keys.data_ptr());
 
     erase_kernel<Key, Hash, Eq>
@@ -353,6 +407,7 @@ void HashMapGPUImpl<Key, Hash, Eq>::erase(const at::Tensor& keys) {
 // Clear
 template <typename Key, typename Hash, typename Eq>
 void HashMapGPUImpl<Key, Hash, Eq>::clear() {
+    c10::cuda::CUDAGuard device_guard(device());
     backend_.clear();
     reset_heap();
 }
@@ -378,10 +433,17 @@ struct KeyExtractor {
 
 template <typename Key, typename Hash, typename Eq>
 std::pair<at::Tensor, at::Tensor> HashMapGPUImpl<Key, Hash, Eq>::items() {
+    c10::cuda::CUDAGuard device_guard(device());
     int64_t n = backend_.size();
     if (n == 0) {
-        std::cout << "No active entries found.\n";
-        return std::make_pair(at::Tensor(), at::Tensor());
+        auto key_option = at::TensorOptions()
+                                  .dtype(torch::kInt32)
+                                  .device(heap_counter_.device());
+        auto index_option = at::TensorOptions()
+                                    .dtype(torch::kInt64)
+                                    .device(heap_counter_.device());
+        return std::make_pair(at::zeros({0, (int64_t)key_dim_}, key_option),
+                              at::zeros({0}, index_option));
     }
 
     std::vector<int64_t> key_shape{n, (int64_t)key_dim_};
@@ -428,13 +490,23 @@ template <typename Key, typename Hash, typename Eq>
 void HashMapGPUImpl<Key, Hash, Eq>::load_states(
         const std::unordered_map<std::string, at::Tensor>& states) {
     using namespace torch::indexing;
+    c10::cuda::CUDAGuard device_guard(device());
 
-    auto active_keys = states.at("active_keys");
-    auto active_indices = states.at("active_indices");
+    auto active_keys = states.at("active_keys")
+                               .to(heap_.device(), torch::kInt32)
+                               .contiguous();
+    auto active_indices = states.at("active_indices")
+                                  .to(heap_.device(), torch::kInt64)
+                                  .contiguous();
     auto heap = states.at("heap");
+
+    // Drop whatever the map currently holds: the states fully replace it.
+    backend_.clear();
 
     // Load heap info
     int count = active_keys.size(0);
+    TORCH_CHECK(count <= capacity_, "Cannot load ", count,
+                " active keys into a hash map of capacity ", capacity_);
     heap_counter_[0] = count;
     heap_.index_put_({None}, heap.to(heap_.device()));
 

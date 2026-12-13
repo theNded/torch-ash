@@ -52,7 +52,7 @@ public:
 
     virtual int64_t size() = 0;
 
-    at::Device device() { return heap_counter_.device(); }
+    at::Device device() const { return heap_counter_.device(); }
 
     int64_t key_dim_;
     int64_t capacity_;
