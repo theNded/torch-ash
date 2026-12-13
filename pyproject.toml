@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=64", "wheel", "pybind11>=2.10", "cmake>=3.18", "ninja"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ash"
+version = "0.1.0"
+description = "ASH: Adaptive Sparse Hashing grids for PyTorch"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Wei Dong", email = "weidong@andrew.cmu.edu" }]
+requires-python = ">=3.10"
+dependencies = ["torch", "numpy", "einops"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+demo = [
+    "open3d",
+    "opencv-python-headless",
+    "scipy",
+    "matplotlib",
+    "tensorboard",
+    "tqdm",
+    "gdown",
+]
+
+[tool.setuptools]
+packages = ["ash"]
+zip-safe = false
+
+# The C++/CUDA extension is compiled against the torch, cmake, ninja and
+# pybind11 that are already installed in the environment.
+[tool.uv]
+no-build-isolation-package = ["ash"]

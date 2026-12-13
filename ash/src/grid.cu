@@ -58,7 +58,7 @@ struct functor_t {
         using DiffInterpFunctor = DiffSmoothStepFunctor<scalar_t>; \
         return __VA_ARGS__();                                      \
     } else {                                                       \
-        AT_ERROR("Unknown interpolation functor: ", name);         \
+        TORCH_CHECK(false, "Unknown interpolation functor: ", name);         \
     }
 
 const float kInterpSumWeightThreshold = 0.99999;

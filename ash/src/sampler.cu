@@ -90,7 +90,7 @@ std::tuple<at::Tensor, at::Tensor> ray_find_near_far(
             std::dynamic_pointer_cast<HashMapGPUImpl<key_t, hash_t, eq_t>>(
                     hashmap.impl_);
     if (hashmap_impl == nullptr) {
-        AT_ERROR(
+        TORCH_CHECK(false,
                 "hashmap is not a GPU hashmap of type <int, 3>, ray sample not "
                 "supported");
     }
@@ -234,7 +234,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> ray_sample(
             std::dynamic_pointer_cast<HashMapGPUImpl<key_t, hash_t, eq_t>>(
                     hashmap.impl_);
     if (hashmap_impl == nullptr) {
-        AT_ERROR(
+        TORCH_CHECK(false,
                 "hashmap is not a GPU hashmap of type <int, 3>, ray sample not "
                 "supported");
     }

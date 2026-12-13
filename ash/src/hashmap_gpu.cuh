@@ -360,15 +360,18 @@ void HashMapGPUImpl<Key, Hash, Eq>::clear() {
 // Enumerate
 template <typename Key>
 struct IndexExtractor {
-    __host__ __device__ int64_t
-    operator()(const thrust::pair<Key, int>& x) const {
+    // stdgpu's value_type is stdgpu::pair<const Key, int> (formerly
+    // thrust::pair), so accept any pair-like type.
+    template <typename Pair>
+    __host__ __device__ int64_t operator()(const Pair& x) const {
         return int64_t(x.second);
     }
 };
 
 template <typename Key>
 struct KeyExtractor {
-    __host__ __device__ Key operator()(const thrust::pair<Key, int>& x) const {
+    template <typename Pair>
+    __host__ __device__ Key operator()(const Pair& x) const {
         return x.first;
     }
 };
