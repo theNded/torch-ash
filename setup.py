@@ -1,107 +1,130 @@
-from setuptools import setup
-import subprocess
 import os
 import os.path as osp
-import warnings
+import subprocess
 
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+from setuptools import setup
+from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
 ROOT_DIR = osp.dirname(osp.abspath(__file__))
 
-__version__ = "0.0.1"
+# stdgpu is a git submodule. It is configured, built and installed under
+# build/stdgpu so that the submodule working tree stays clean.
+STDGPU_DIR = osp.join(ROOT_DIR, "ext", "stdgpu")
+STDGPU_BUILD_DIR = osp.join(ROOT_DIR, "build", "stdgpu", "build")
+STDGPU_INSTALL_DIR = osp.join(ROOT_DIR, "build", "stdgpu", "install")
 
-INSTALL_REQUIREMENTS = ["wandb", "configargparse"]
+CC_FLAGS = ["-std=c++20", "-O3", "-fPIC", "-Wunused-local-typedefs"]
+NVCC_FLAGS = [
+    "-std=c++20",
+    "-O3",
+    "-Xcompiler=-fno-gnu-unique,-fPIC",
+    "--expt-relaxed-constexpr",
+    "--expt-extended-lambda",
+    # torch's headers use "module" as an identifier, which nvcc flags with
+    # warning #3189-D on every translation unit.
+    "-diag-suppress=3189",
+]
+
 include_dirs = [
-    osp.join(ROOT_DIR, "src"),
+    osp.join(ROOT_DIR, "ash", "src"),
+    osp.join(STDGPU_INSTALL_DIR, "include"),
 ]
-
-CC_FLAGS = ["-std=c++17", "-Wunused-local-typedefs"]
-NVCC_FLAGS = ["-std=c++17"]
-
-CC_FLAGS += ["-O3", "-fPIC"]
-NVCC_FLAGS += ["-O3", "-Xcompiler=-fno-gnu-unique,-fPIC"]
-
-# Build dependency with Cmake
-stdgpu_dir = osp.join(ROOT_DIR, "ext", "stdgpu")
-stdgpu_build_dir = osp.join(stdgpu_dir, "build")
-stdgpu_install_dir = osp.join(stdgpu_dir, "install")
-
-cmake_flags = [
-    f"-DCMAKE_INSTALL_PREFIX={stdgpu_install_dir}",
-    "-DSTDGPU_BUILD_SHARED_LIBS=OFF",
-    "-DSTDGPU_BUILD_EXAMPLES=OFF",
-    "-DSTDGPU_BUILD_TESTS=OFF",
-    "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
-]
-
-print("Building external project ...")
-subprocess.run(["cmake", "-S", stdgpu_dir, "-B", stdgpu_build_dir] + cmake_flags)
-subprocess.run(["cmake", "--build", stdgpu_build_dir, "-t", "install"])
-
-include_dirs.append(osp.join(stdgpu_install_dir, "include/"))
-library_dirs = [osp.join(stdgpu_install_dir, "lib")]
+library_dirs = [osp.join(STDGPU_INSTALL_DIR, "lib")]
 libraries = ["stdgpu"]
 
-# From PyTorch3D
-cub_home = os.environ.get("CUB_HOME", None)
-if cub_home is None:
-    prefix = os.environ.get("CONDA_PREFIX", None)
-    if prefix is not None and os.path.isdir(prefix + "/include/cub"):
-        cub_home = prefix + "/include"
+# Only honored when explicitly requested (CUDA >= 11 ships CUB).
+cub_home = os.environ.get("CUB_HOME")
+if cub_home:
+    include_dirs.append(osp.realpath(cub_home).replace("\\ ", " "))
 
-if cub_home is None:
-    warnings.warn(
-        "The environment variable `CUB_HOME` was not found."
-        "Installation will fail if your system CUDA toolkit version is less than 11."
-        "NVIDIA CUB can be downloaded "
-        "from `https://github.com/NVIDIA/cub/releases`. You can unpack "
-        "it to a location of your choice and set the environment variable "
-        "`CUB_HOME` to the folder containing the `CMakeListst.txt` file."
-    )
-else:
-    include_dirs.append(os.path.realpath(cub_home).replace("\\ ", " "))
 
-try:
-    ext_modules = [
-        CUDAExtension(
-            "__ash",
-            [
-                "ash/src/pybind.cpp",
-                "ash/src/hashmap.cpp",
-                "ash/src/hashmap_gpu.cu",
-                "ash/src/hashmap_cpu.cpp",
-                "ash/src/sampler.cu",
-                "ash/src/grid.cu"
-            ],
-            include_dirs=include_dirs,
-            library_dirs=library_dirs,
-            libraries=libraries,
-            extra_compile_args={
-                "cxx": CC_FLAGS,
-                "nvcc": NVCC_FLAGS,
-            },
-            optional=False,
-        ),
+def cuda_arch_list():
+    """Architectures from TORCH_CUDA_ARCH_LIST (e.g. "8.0;9.0+PTX"), as
+    CMake architecture numbers (e.g. ["80", "90"])."""
+    archs = os.environ.get("TORCH_CUDA_ARCH_LIST", "")
+    out = []
+    for a in archs.replace(" ", ";").split(";"):
+        a = a.strip().split("+")[0]
+        if a:
+            out.append(a.replace(".", ""))
+    return out
+
+
+def build_stdgpu():
+    if not osp.isfile(osp.join(STDGPU_DIR, "CMakeLists.txt")):
+        raise RuntimeError(
+            f"{STDGPU_DIR}/CMakeLists.txt not found. Fetch the stdgpu submodule "
+            "with `git submodule update --init --recursive`."
+        )
+
+    cmake_flags = [
+        f"-DCMAKE_INSTALL_PREFIX={STDGPU_INSTALL_DIR}",
+        "-DCMAKE_INSTALL_LIBDIR=lib",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DSTDGPU_BUILD_SHARED_LIBS=OFF",
+        "-DSTDGPU_BUILD_EXAMPLES=OFF",
+        "-DSTDGPU_BUILD_BENCHMARKS=OFF",
+        "-DSTDGPU_BUILD_TESTS=OFF",
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
     ]
-except:
-    import warnings
+    if CUDA_HOME:
+        cmake_flags.append(f"-DCMAKE_CUDA_COMPILER={osp.join(CUDA_HOME, 'bin', 'nvcc')}")
+    archs = cuda_arch_list()
+    if archs:
+        cmake_flags.append(f"-DCMAKE_CUDA_ARCHITECTURES={';'.join(archs)}")
 
-    warnings.warn("Failed to build CUDA extension")
-    ext_modules = []
+    print("Building stdgpu ...", flush=True)
+    os.makedirs(STDGPU_BUILD_DIR, exist_ok=True)
+    subprocess.run(
+        ["cmake", "-S", STDGPU_DIR, "-B", STDGPU_BUILD_DIR] + cmake_flags,
+        check=True,
+    )
+    subprocess.run(
+        ["cmake", "--build", STDGPU_BUILD_DIR, "--target", "install", "--parallel"],
+        check=True,
+    )
 
-# shutil.copy(osp.join(library_dirs[0], 'libstdgpu.so'),
-#             osp.join('/home', 'wei', 'libstdgpu.so'))
+
+class AshBuildExtension(BuildExtension):
+    """Builds stdgpu with CMake right before compiling the extension, so that
+    metadata-only commands (egg_info, sdist, ...) do not trigger a CMake build."""
+
+    def build_extensions(self):
+        build_stdgpu()
+        super().build_extensions()
+
+
+# Default to the architecture of the visible GPU (torch would otherwise probe
+# it as well); fall back to torch's own default when no GPU is present.
+if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"
+    except Exception:
+        pass
+
+ext_modules = [
+    CUDAExtension(
+        "__ash",
+        [
+            "ash/src/pybind.cpp",
+            "ash/src/hashmap.cpp",
+            "ash/src/hashmap_gpu.cu",
+            "ash/src/hashmap_cpu.cpp",
+            "ash/src/sampler.cu",
+            "ash/src/grid.cu",
+        ],
+        include_dirs=include_dirs,
+        library_dirs=library_dirs,
+        libraries=libraries,
+        extra_compile_args={"cxx": CC_FLAGS, "nvcc": NVCC_FLAGS},
+    ),
+]
 
 setup(
-    name="ash",
-    version=__version__,
-    author="Wei Dong",
-    author_email="weidong@andrew.cmu.edu",
-    description="",
-    long_description="",
     ext_modules=ext_modules,
-    setup_requires=["pybind11>=2.5.0"],
-    packages=["ash"],  # Directory name
-    cmdclass={"build_ext": BuildExtension},
-    zip_safe=False,
+    cmdclass={"build_ext": AshBuildExtension},
 )

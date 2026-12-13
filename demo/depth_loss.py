@@ -33,7 +33,7 @@ def reduction_batch_based(image_loss, M):
     divisor = torch.sum(M)
 
     if divisor == 0:
-        return 0
+        return image_loss.sum() * 0.0  # zero tensor, keeps the graph and .item() working
     else:
         return torch.sum(image_loss) / divisor
 
@@ -44,6 +44,7 @@ def reduction_image_based(image_loss, M):
     # avoid division by 0 (if M = sum(mask) = 0: image_loss = 0)
     valid = M.nonzero()
 
+    image_loss = image_loss.clone()
     image_loss[valid] = image_loss[valid] / M[valid]
 
     return torch.mean(image_loss)
