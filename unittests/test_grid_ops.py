@@ -55,6 +55,35 @@ class TestSpatialInit:
         assert indices.shape == (len(expected), 1)
         assert cells.shape == (1, 64, 3) and cell_indices.shape == (1, 64)
 
+    @pytest.mark.parametrize("bidirectional", [False, True])
+    def test_many_points_dilation(self, bidirectional):
+        # A 640x480 depth frame unprojects to ~300k points that fall into a few
+        # hundred sparse grids. The dilated temporary must scale with the number of
+        # unique grids, not with the number of points (300k x 125 = 37M slots).
+        grid_dim = 8
+        grid = SparseDenseGrid(3, 20000, 1, grid_dim, device=device)
+        g = torch.Generator(device="cpu").manual_seed(0)
+        points = torch.rand(300_000, 3, generator=g) * torch.tensor([6.0, 5.0, 3.0]) * grid_dim
+        points = points.to(device)
+
+        out_coords, _, indices, _ = grid.spatial_init_(
+            points, dilation=2, bidirectional=bidirectional
+        )
+
+        base = torch.unique(torch.floor(points / grid_dim).int(), dim=0).cpu().tolist()
+        offsets = range(-2, 3) if bidirectional else range(0, 3)
+        expected = {
+            (x + i, y + j, z + k)
+            for x, y, z in base
+            for i in offsets
+            for j in offsets
+            for k in offsets
+        }
+        assert grid.engine.size() == len(expected)
+        assert _grid_coord_set(grid) == expected
+        assert out_coords.shape == (len(expected), 1, 3)
+        assert indices.shape == (len(expected), 1)
+
     def test_single_point_dilation(self):
         grid = SparseDenseGrid(3, 200, 1, 4, device=device)
         grid.spatial_init_(torch.full((1, 3), 2.0, device=device), 2, True)

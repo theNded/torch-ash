@@ -22,13 +22,21 @@ def from_o3d(tensor):
 
 
 def get_image_files(
-    path, folders=["image", "color"], exts=["jpg", "png", "pgm", "npy"]
+    path,
+    folders=("image", "color"),
+    exts=("jpg", "png", "pgm", "npy"),
+    optional=False,
 ):
+    """Find the sorted image files of the first non-empty folder/extension.
+    Returns an empty list instead of raising if `optional` is set and nothing is found."""
+    path = Path(path)
     for folder in folders:
         for ext in exts:
             image_fnames = sorted((path / folder).glob(f"*.{ext}"))
             if len(image_fnames) > 0:
                 return image_fnames
+    if optional:
+        return []
     raise ValueError(f"no images found in {path}")
 
 
@@ -162,7 +170,9 @@ class ImageDataset(torch.utils.data.Dataset):
             self.depth_fnames = get_image_files(
                 self.path, folders=["omni_depth"], exts=["npy"]
             )
-            self.depth_scales = np.loadtxt(self.path / "depth_scales.txt")
+            self.depth_scales = np.atleast_1d(
+                np.loadtxt(self.path / "depth_scales.txt")
+            )
             assert len(self.depth_scales) == len(
                 self.depth_fnames
             ), "Please ensure learned depth is generated and its scale is estimated."
@@ -170,8 +180,9 @@ class ImageDataset(torch.utils.data.Dataset):
         else:
             raise ValueError(f"unknown depth type {self.depth_type}")
 
+        # Normals are optional: datasets without omni_normal/ simply have none.
         self.normal_fnames = get_image_files(
-            self.path, folders=["omni_normal"], exts=["npy"]
+            self.path, folders=["omni_normal"], exts=["npy"], optional=True
         )
 
         # Load intrinsics and poses
@@ -203,16 +214,17 @@ class ImageDataset(torch.utils.data.Dataset):
             rgb_ims.append(load_image(self.image_fnames[i], "image"))
             if len(self.normal_fnames) > 0:
                 pbar.set_description(f"Loading {self.normal_fnames[i].name}")
-                normal_im = load_image(self.normal_fnames[i], "omni_normal")
+                normal_im = load_image(self.normal_fnames[i], "normal")
                 normal_im = (normal_im - 0.5) * 2.0
-                normal_im = normal_im / np.linalg.norm(
-                    normal_im, axis=-1, keepdims=True
+                normal_im = normal_im / np.maximum(
+                    np.linalg.norm(normal_im, axis=-1, keepdims=True), 1e-8
                 )
                 normal_ims.append(normal_im)
             pbar.update()
         self.depth_ims = np.stack(depth_ims)
         self.rgb_ims = np.stack(rgb_ims)
         self.normal_ims = np.stack(normal_ims) if len(normal_ims) > 0 else None
+        # Plain int attribute (rgbd_fusion.py relies on `dataset.num_images`)
         self.num_images, self.H, self.W = self.depth_ims.shape[:3]
         assert self.rgb_ims.shape == (self.num_images, self.H, self.W, 3)
         assert self.normal_ims is None or self.normal_ims.shape == (
@@ -240,6 +252,7 @@ class ImageDataset(torch.utils.data.Dataset):
         poses = []
         extrinsics = []
         for pose in self.poses_unnormalized:
+            pose = pose.copy()  # keep poses_unnormalized intact
             pose[:3, 3] = (pose[:3, 3] - self.center) * self.scale
             poses.append(pose)
             extrinsics.append(np.linalg.inv(pose))
@@ -271,9 +284,10 @@ class ImageDataset(torch.utils.data.Dataset):
             rays_d_norm = np.linalg.norm(rays_d, axis=-1, keepdims=True)
             rays_o = np.tile(self.poses[i, :3, 3], (self.H * self.W, 1))
 
-            self.rays_o.append(rays_o)
-            self.rays_d.append(rays_d / rays_d_norm)
-            self.rays_d_norm.append(rays_d_norm)
+            # float32 per image to keep the peak memory low
+            self.rays_o.append(rays_o.astype(np.float32))
+            self.rays_d.append((rays_d / rays_d_norm).astype(np.float32))
+            self.rays_d_norm.append(rays_d_norm.astype(np.float32))
 
         self.rays_d = (
             np.concatenate(self.rays_d, axis=0).reshape(-1, 3).astype(np.float32)
@@ -294,7 +308,7 @@ class ImageDataset(torch.utils.data.Dataset):
             for i in pbar:
                 pbar.set_description(f"Transforming normals for image {i}")
                 normals = self.normal_ims[i].reshape(-1, 3) @ self.poses[i, :3, :3].T
-                self.normals.append(normals)
+                self.normals.append(normals.astype(np.float32))
             self.normals = (
                 np.concatenate(self.normals, axis=0).reshape(-1, 3).astype(np.float32)
             )
@@ -311,13 +325,10 @@ class ImageDataset(torch.utils.data.Dataset):
             "intrinsic": self.intrinsic,
         }
 
-    def num_images(self):
-        return len(self.rgb_ims)
-
     def __len__(self):
         if not self.generate_rays:
             raise RuntimeError(
-                f"Cannot get number of rays from image-only dataset. Please use num_images() instead."
+                f"Cannot get number of rays from image-only dataset. Please use the `num_images` attribute and get_image(i) instead."
                 f"If you want to use rays, please set generate_rays=True when creating the dataset."
             )
 
@@ -341,7 +352,7 @@ class ImageDataset(torch.utils.data.Dataset):
             "rgb": self.rgbs[idx],  # (N, 3)
             "normal": self.normals[idx]
             if self.normal_ims is not None
-            else None,  # (N, 3)
+            else None,  # (N, 3), None without normals
         }
 
 
@@ -375,11 +386,13 @@ class Dataloader:
         batch = self.dataset.__getitem__(indices)
         for k, v in batch.items():
             # TODO: use key check instead
+            if v is None:  # optional fields, e.g. normal
+                continue
             if isinstance(v, np.ndarray):
                 batch[k] = torch.from_numpy(v).to(self.device)
-            elif isinstance(v, float):  # depth_scale
+            elif isinstance(v, (float, np.floating)):  # depth_scale
                 batch[k] = torch.tensor(v).unsqueeze(-1).float().to(self.device)
-            elif isinstance(v, int):  # view_idx
+            elif isinstance(v, (int, np.integer)):  # view_idx
                 batch[k] = torch.tensor(v).to(self.device)
         return batch
 
@@ -427,7 +440,8 @@ if __name__ == "__main__":
 
             pcd = o3d.t.geometry.PointCloud(to_o3d(positions))
             pcd.point.colors = to_o3d(rgbs)
-            pcd.point.normals = to_o3d(normals)
+            if normals is not None:
+                pcd.point.normals = to_o3d(normals)
 
             geometries.append(pcd)
 

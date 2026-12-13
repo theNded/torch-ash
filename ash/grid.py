@@ -12,7 +12,6 @@ from .grid_query import SparseDenseGridQuery
 from .grid_nns import enumerate_neighbor_coord_offsets
 
 from .core import ASHEngine, ASHModule
-from .hashmap import HashSet
 
 from .common import _get_c_extension
 
@@ -145,6 +144,10 @@ class SparseDenseGrid(ASHModule):
         if len(grid_coords) == 0:
             return empty_result
 
+        # Many points fall into the same sparse grid: deduplicate before dilating so that
+        # the dilated temporary is (#unique grids x neighborhood), not (#points x neighborhood).
+        grid_coords = torch.unique(grid_coords, dim=0)
+
         grid_nb_coord_offsets, _ = enumerate_neighbor_coord_offsets(
             self.in_dim, dilation, bidirectional=bidirectional, device=self.device
         )
@@ -153,16 +156,7 @@ class SparseDenseGrid(ASHModule):
             .view(-1, self.in_dim)
             .int()
         )
-
-        # The dilated coordinates (many of them duplicated) are deduplicated
-        # by a hash set that must be able to hold all of them in the worst case.
-        hash_set = HashSet(
-            key_dim=self.in_dim,
-            capacity=max(len(grid_nb_coords), 1),
-            device=self.device,
-        )
-        hash_set.insert(grid_nb_coords)
-        unique_grid_coords = hash_set.keys()
+        unique_grid_coords = torch.unique(grid_nb_coords, dim=0)
         unique_grid_coords = self.grids_in_bound(unique_grid_coords)
         if len(unique_grid_coords) == 0:
             return empty_result
