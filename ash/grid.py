@@ -249,6 +249,16 @@ class SparseDenseGrid(ASHModule):
             if self.grid_coords is None or self.lut_grid_nb2grid_idx is None:
                 self.construct_grid_neighbor_lut_(radius=1, bidirectional=False)
 
+            # The interpolation kernel returns 0 whenever any of the 8 corners
+            # lies in an unallocated block (grid_nb_idx == -1). The coarse block
+            # lookup alone would still report such queries as valid, so require
+            # all 8 corner blocks to exist.
+            if len(grid_indices) > 0:
+                corner_grid_indices = self.lut_grid_nb2grid_idx[grid_indices].gather(
+                    1, self.lut_cell_nb2grid_nb[cell_indices]
+                )
+                masks = masks & (corner_grid_indices >= 0).all(dim=1)
+
             features = SparseDenseGridQuery.apply(
                 self.embeddings,
                 offsets,

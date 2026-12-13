@@ -12,8 +12,11 @@ Two interchangeable backends, no display needed:
   PyTorch (GPU if available, else CPU) with Phong shading and supersampling
   anti-aliasing. 100k-500k triangles take about a second per view on a GPU.
 
-``--backend auto`` (default) probes Open3D in a subprocess (a broken GL stack can
-abort the process) and falls back to the torch rasterizer.
+``--backend torch`` is the default: on headless Vulkan nodes Open3D's offscreen
+renderer was seen to render several views solid black (single-sided culling /
+Filament headless quirk), while the torch rasterizer is reliable. ``--backend auto``
+probes Open3D in a subprocess (a broken GL stack can abort the process) and falls
+back to the torch rasterizer.
 
 Examples:
     python demo/render_mesh.py outputs/fusion/mesh_filtered.ply
@@ -372,8 +375,7 @@ class Open3DRenderer:
         import open3d as o3d
 
         self.o3d = o3d
-        mesh = o3d.geometry.TriangleMesh(mesh)  # copy
-        mesh.compute_vertex_normals()
+        mesh = self._double_sided(o3d, mesh)
         rendering = o3d.visualization.rendering
         self.renderer = rendering.OffscreenRenderer(width, height)
         mat = rendering.MaterialRecord()
@@ -381,6 +383,26 @@ class Open3DRenderer:
         self.renderer.scene.set_background([*BACKGROUND, 1.0])
         self.renderer.scene.add_geometry("mesh", mesh, mat)
         self.size = (width, height)
+
+    @staticmethod
+    def _double_sided(o3d, mesh):
+        """Copy of the mesh with every triangle duplicated with reversed winding
+        (and its own, opposite vertex normals), so back faces are never culled
+        and lit from the viewer side. Filament culls single-sided triangles and
+        otherwise some views of open surfaces come out solid black."""
+        vertices = np.asarray(mesh.vertices)
+        faces = np.asarray(mesh.triangles)
+        n = len(vertices)
+        both = o3d.geometry.TriangleMesh()
+        both.vertices = o3d.utility.Vector3dVector(np.concatenate([vertices, vertices]))
+        both.triangles = o3d.utility.Vector3iVector(
+            np.concatenate([faces, faces[:, ::-1] + n])
+        )
+        if mesh.has_vertex_colors():
+            colors = np.asarray(mesh.vertex_colors)
+            both.vertex_colors = o3d.utility.Vector3dVector(np.concatenate([colors, colors]))
+        both.compute_vertex_normals()  # flipped copy gets the opposite normals
+        return both
 
     def render(self, K, w2c) -> np.ndarray:
         w, h = self.size
@@ -452,7 +474,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("meshes", nargs="+", type=Path, help="one or more .ply meshes")
     parser.add_argument("--output_dir", type=Path, default=Path("outputs/render"))
-    parser.add_argument("--backend", choices=["auto", "open3d", "torch"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "open3d", "torch"], default="torch")
     parser.add_argument("--width", type=int, default=None, help="default 800 (orbit) or the dataset's image width")
     parser.add_argument("--height", type=int, default=None, help="default 600 (orbit) or follows the dataset's aspect")
     parser.add_argument("--num_views", type=int, default=8)

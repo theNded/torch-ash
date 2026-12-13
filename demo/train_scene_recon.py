@@ -110,6 +110,7 @@ class PlainVoxels(nn.Module):
                 "normal": zeros(3),
                 "weights": zeros(1),
                 "sdf_grads": rays_o.new_zeros((0, 3)),
+                "masks": rays_o.new_zeros((0, 1), dtype=torch.bool),
                 "near": rays_near,
                 "far": rays_far,
             }
@@ -162,6 +163,7 @@ class PlainVoxels(nn.Module):
             "normal": rendered_normals,
             "weights": accumulated_weights,
             "sdf_grads": sdf_grads,
+            "masks": masks,
             "near": rays_near,
             "far": rays_far,
         }
@@ -258,6 +260,7 @@ def eval_image(model, dataset, dataloader, view_idx, eval_batch_size, near, far)
     start = view_idx * pixel_count
     keys = ["rgb", "weights", "depth", "normal", "near", "far"]
     chunks = {k: [] for k in keys}
+    gt_normals = []
     model.eval()
     for s in range(start, start + pixel_count, eval_batch_size):
         indices = np.arange(s, min(s + eval_batch_size, start + pixel_count))
@@ -268,11 +271,28 @@ def eval_image(model, dataset, dataloader, view_idx, eval_batch_size, near, far)
             )
         for k in keys:
             chunks[k].append(result[k].detach().cpu().numpy())
+        if datum["normal"] is not None:  # world-space, like the rendered normals
+            gt_normals.append(datum["normal"].cpu().numpy())
     model.train()
-    return {
+    out = {
         k: np.concatenate(v, axis=0).reshape(dataset.H, dataset.W, -1)
         for k, v in chunks.items()
     }
+    if gt_normals:
+        out["gt_normal"] = np.concatenate(gt_normals, axis=0).reshape(
+            dataset.H, dataset.W, -1
+        )
+    return out
+
+
+def psnr(pred, gt, mask=None):
+    """PSNR of images in [0, 1], optionally on the pixels where mask is True."""
+    if mask is not None:
+        if not mask.any():
+            return float("nan")
+        pred, gt = pred[mask], gt[mask]
+    mse = float(np.mean((pred - gt) ** 2))
+    return float(-10.0 * np.log10(max(mse, 1e-10)))
 
 
 if __name__ == "__main__":
@@ -289,6 +309,7 @@ if __name__ == "__main__":
     parser.add_argument("--train_batch_size", type=int, default=65536)
     parser.add_argument("--eval_batch_size", type=int, default=4096)
     parser.add_argument("--eval_every", type=int, default=500, help="steps between mesh extraction and eval renders")
+    parser.add_argument("--eval_view", type=int, default=0, help="the view rendered at every eval step, so eval images show progression")
     parser.add_argument("--output_dir", type=str, default=None,
                         help="meshes, eval images, grid.pt and tensorboard logs (default logs/<timestamp>)")
     args = parser.parse_args()
@@ -337,8 +358,17 @@ if __name__ == "__main__":
     # Training
     depth_loss_fn = ScaleAndShiftInvariantLoss()
     pbar = tqdm(range(args.steps + 1))
-    eval_count = 0
-    eval_view_stride = max(1, dataset.num_images // 8)
+    assert (
+        0 <= args.eval_view < dataset.num_images
+    ), f"--eval_view {args.eval_view} out of range [0, {dataset.num_images})"
+    view_idx = args.eval_view
+
+    # Save the (Gaussian-filtered) initial surface before any optimization
+    mesh_init = model.marching_cubes()
+    if mesh_init is not None:
+        o3d.io.write_triangle_mesh(
+            str(output_dir / "mesh_init.ply"), mesh_init.to_legacy()
+        )
 
     for step in pbar:
         optim.zero_grad()
@@ -368,7 +398,15 @@ if __name__ == "__main__":
         losses["depth"] = depth_loss
         loss = loss + 0.1 * depth_loss
 
-        eikonal_loss_ray = (torch.norm(result["sdf_grads"], dim=-1) - 1).abs().mean()
+        # Only valid samples: invalid ones (outside the interpolable region) have
+        # zero gradients and would distort the loss.
+        valid = result["masks"].squeeze(-1)
+        if valid.any():
+            eikonal_loss_ray = (
+                (torch.norm(result["sdf_grads"][valid], dim=-1) - 1).abs().mean()
+            )
+        else:
+            eikonal_loss_ray = result["sdf_grads"].sum() * 0.0
 
         uniform_samples = model.grid.uniform_sample(train_batch_size)
         uniform_sdf_grads = model.grad_fn(uniform_samples)
@@ -397,8 +435,6 @@ if __name__ == "__main__":
                     str(output_dir / f"mesh_{step}.ply"), mesh.to_legacy()
                 )
 
-            view_idx = (eval_count * eval_view_stride) % dataset.num_images
-            eval_count += 1
             im = eval_image(
                 model, dataset, eval_dataloader, view_idx, eval_batch_size, near, far
             )
@@ -406,12 +442,21 @@ if __name__ == "__main__":
             optim.zero_grad(set_to_none=True)
 
             im_rgbs = np.clip(im["rgb"], 0, 1)
+            gt_rgb = np.clip(dataset.rgb_ims[view_idx], 0, 1)
+            eval_psnr = psnr(im_rgbs, gt_rgb)
+            valid_psnr = psnr(im_rgbs, gt_rgb, im["weights"][..., 0] > 0.5)
+            print(
+                f"[eval step {step}] view {view_idx}: "
+                f"PSNR {eval_psnr:.2f} dB (full), {valid_psnr:.2f} dB (weights > 0.5)"
+            )
+            writer.add_scalar("eval/psnr", eval_psnr, step)
+            writer.add_scalar("eval/psnr_valid", valid_psnr, step)
             im_normals = np.clip((im["normal"] + 1.0) * 0.5, 0, 1)
 
             fig, axes = plt.subplots(2, 4, figsize=(16, 6))
             axes[0, 0].imshow(im_rgbs)
-            axes[0, 0].set_title("rgb")
-            axes[0, 1].imshow(np.clip(dataset.rgb_ims[view_idx], 0, 1))
+            axes[0, 0].set_title(f"rgb (PSNR {eval_psnr:.2f})")
+            axes[0, 1].imshow(gt_rgb)
             axes[0, 1].set_title("gt rgb")
             axes[0, 2].imshow(im["weights"][..., 0])
             axes[0, 2].set_title("weights")
@@ -420,10 +465,10 @@ if __name__ == "__main__":
             axes[1, 0].imshow(im["depth"][..., 0])
             axes[1, 0].set_title("depth")
             axes[1, 1].imshow(im_normals)
-            axes[1, 1].set_title("normal")
+            axes[1, 1].set_title("normal (world)")
             if has_normals:
-                axes[1, 2].imshow(np.clip((dataset.normal_ims[view_idx] + 1.0) * 0.5, 0, 1))
-                axes[1, 2].set_title("gt normal")
+                axes[1, 2].imshow(np.clip((im["gt_normal"] + 1.0) * 0.5, 0, 1))
+                axes[1, 2].set_title("gt normal (world)")
             else:
                 axes[1, 2].imshow(dataset.depth_ims[view_idx])
                 axes[1, 2].set_title("gt depth")

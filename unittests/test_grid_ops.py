@@ -112,7 +112,8 @@ class TestSpatialInit:
 
         x = torch.tensor([[1.5, 0.5, 0.5], [0.5, 0.5, 0.5]], device=device)
         _, masks = grid(x, interpolation="linear")  # builds the LUT
-        assert masks.all()
+        # The first query reaches into the missing +x block, so it is invalid
+        assert masks.tolist() == [False, True]
         assert grid.lut_grid_nb2grid_idx is not None
 
         # Allocate the positive neighbors of the origin grid
@@ -349,3 +350,53 @@ class TestSurface:
         tsdfs = torch.zeros(10, 64, 1, device=device)
         assert grid.marching_cubes(tsdfs, tsdfs + 1) is None
         assert grid.marching_cubes(tsdfs, tsdfs + 1, vertices_only=True) is None
+
+
+class TestBoundaryMask:
+    """Interpolating queries whose corners reach into unallocated blocks
+    return zero features, and must not be reported as valid."""
+
+    def _grid(self):
+        grid = SparseDenseGrid(3, 10, 1, 4, device=device)
+        # A single allocated block [0, 4)^3 in cell units.
+        grid.spatial_init_(torch.full((1, 3), 2.0, device=device), dilation=0)
+        assert grid.engine.size() == 1
+        with torch.no_grad():
+            grid.embeddings.fill_(1.0)
+        return grid
+
+    @pytest.mark.parametrize("interpolation", ["linear", "smooth_step"])
+    def test_interior_and_boundary(self, interpolation):
+        grid = self._grid()
+        x = torch.tensor(
+            [
+                [1.5, 1.5, 1.5],  # interior: all 8 corners in the block
+                [3.5, 1.5, 1.5],  # +x corner in unallocated block
+                [1.5, 3.5, 1.5],  # +y corner in unallocated block
+                [1.5, 1.5, 3.5],  # +z corner in unallocated block
+                [3.5, 3.5, 3.5],  # all +x/+y/+z corners outside
+                [10.5, 1.5, 1.5],  # block itself unallocated
+            ],
+            device=device,
+        )
+        features, masks = grid(x, interpolation=interpolation)
+        assert masks.tolist() == [True, False, False, False, False, False]
+        assert features[0].item() == pytest.approx(1.0)
+        assert (features[1:] == 0).all()
+
+    def test_nearest_keeps_block_mask(self):
+        grid = self._grid()
+        x = torch.tensor(
+            [[1.5, 1.5, 1.5], [3.5, 3.5, 3.5], [10.5, 1.5, 1.5]], device=device
+        )
+        features, masks = grid(x, interpolation="nearest")
+        assert masks.tolist() == [True, True, False]
+        assert features[:2].eq(1.0).all()
+
+    def test_empty_query(self):
+        grid = self._grid()
+        for interpolation in ["linear", "smooth_step"]:
+            features, masks = grid(
+                torch.empty(0, 3, device=device), interpolation=interpolation
+            )
+            assert len(features) == 0 and len(masks) == 0
